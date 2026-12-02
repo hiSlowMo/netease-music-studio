@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>在 iPhone 的网易云音乐中打开</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --foreground: var(--color-text-primary, light-dark(#181818, #f4f4f4));
+      --secondary: var(--color-text-secondary, light-dark(#555, #b9b9b9));
+      --surface: var(--color-background-secondary, light-dark(#f1f1f1, #292929));
+    }
+    :root[data-theme="light"] { color-scheme: light; --fallback-text: #181818; --fallback-muted: #555; }
+    :root[data-theme="dark"] { color-scheme: dark; --fallback-text: #f4f4f4; --fallback-muted: #b9b9b9; }
+    [hidden] { display: none !important; }
+    body { margin: 0; color: var(--fallback-text, CanvasText); color: var(--foreground);
+           font: 15px/1.45 system-ui, sans-serif; }
+    main { padding: 14px; }
+    .track { display: flex; gap: 12px; align-items: center; }
+    .art { position: relative; display: grid; place-items: center; flex: 0 0 64px; height: 64px;
+           border-radius: 11px; overflow: hidden; background: ButtonFace; background: var(--surface);
+           color: var(--fallback-muted, CanvasText); color: var(--secondary);
+           font-size: 24px; }
+    .art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    .summary { min-width: 0; }
+    .label { font-size: 12px; font-weight: 600; color: var(--fallback-muted, CanvasText); color: var(--secondary); }
+    h1 { margin: 2px 0; font-size: 17px; line-height: 1.3; }
+    h1, .details { overflow-wrap: anywhere; }
+    .details, .status { margin: 0; font-size: 13px; color: var(--fallback-muted, CanvasText); color: var(--secondary); }
+    .actions { margin-top: 14px; }
+    button, input { font: inherit; }
+    button { min-height: 44px; padding: 8px 12px; border: 0; border-radius: 9px; cursor: pointer; }
+    .primary { width: 100%; background: #b9162e; color: #fff; font-weight: 650; }
+    .secondary { display: flex; flex-wrap: wrap; gap: 2px 10px; }
+    .secondary button { background: transparent; color: inherit; color: var(--foreground); font-size: 13px; }
+    button:focus-visible, input:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+    input { display: block; box-sizing: border-box; width: 100%; margin-bottom: 8px; padding: 8px;
+           border: 1px solid currentColor; border-radius: 7px; }
+  </style>
+</head>
+<body>
+  <main id="card">
+    <div class="track" id="summary" hidden>
+      <div class="art" aria-hidden="true"><span>♫</span><img id="cover" alt="" hidden></div>
+      <div class="summary">
+        <div class="label">网易云音乐 · iPhone</div>
+        <h1 id="title"></h1>
+        <p id="details" class="details"></p>
+      </div>
+    </div>
+    <div class="actions" id="actions" hidden>
+      <button class="primary" id="open-app" type="button">在网易云音乐中打开</button>
+      <div class="secondary">
+        <button id="open-web" type="button">打开歌曲网页</button>
+        <button id="copy-app" type="button">复制唤起链接</button>
+      </div>
+      <input id="handoff" aria-label="网易云音乐 HTTPS 唤起链接" type="url" readonly hidden>
+    </div>
+    <p id="status" class="status" role="status">正在准备歌曲链接…</p>
+  </main>
+  <script>
+    (() => {
+      "use strict";
+      const host = window.parent;
+      const elements = Object.fromEntries(
+        ["card", "summary", "cover", "title", "details", "actions", "open-app", "open-web",
+         "copy-app", "handoff", "status"].map(id => [id, document.getElementById(id)])
+      );
+      const appLink = /^https:\/\/m\.music\.163\.com\/m\/applink\/\?scheme=orpheus%3A%2F%2Fsong%2F([1-9][0-9]{0,19})$/;
+      const copyHelp = "如果没有打开，请复制唤起链接到 iPhone 的备忘录，长按并选择在网易云音乐中打开（若有此选项）。";
+      const requests = new Map();
+      let serial = 0;
+      let hostOrigin = "*";
+      let canOpenLinks = false;
+      let receivedResult = false;
+      let resizeObserver;
+      let lastSize;
+      let links;
+
+      function post(fields) {
+        host.postMessage({ jsonrpc: "2.0", ...fields }, hostOrigin);
+      }
+
+      function request(method, params, timeout) {
+        return new Promise((resolve, reject) => {
+          const id = ++serial;
+          const timer = setTimeout(() => {
+            requests.delete(id);
+            reject(new Error("Host did not respond"));
+          }, timeout);
+          requests.set(id, { resolve, reject, timer });
+          post({ id, method, params });
+        });
+      }
+
+      function theme(value) {
+        if (value === "dark" || value === "light") document.documentElement.dataset.theme = value;
+      }
+
+      function getLinks(value) {
+        if (value?.target !== "ios" || value.status !== "awaiting_user" || typeof value.url !== "string") {
+          return null;
+        }
+        const match = appLink.exec(value.url);
+        if (!match || match[0] !== value.url ||
+            (Number.isSafeInteger(value.track?.song_id) && String(value.track.song_id) !== match[1])) return null;
+        const web = `https://y.music.163.com/m/song?id=${match[1]}`;
+        return { app: value.url, web: value.web_url === web ? web : null, id: match[1] };
+      }
+
+      function render(result) {
+        const value = result?.structuredContent;
+        links = result?.isError ? null : getLinks(value);
+        elements.summary.hidden = elements.actions.hidden = !links;
+        elements.handoff.hidden = true;
+        elements.cover.hidden = true;
+        elements.cover.removeAttribute("src");
+        if (!links) {
+          elements.status.textContent = "未取得可用的网易云歌曲链接。";
+          return;
+        }
+        const track = value.track ?? {};
+        elements.title.textContent = typeof track.title === "string" && track.title ? track.title : `歌曲 ${links.id}`;
+        elements.details.textContent = [track.artist, track.album].filter(text => typeof text === "string" && text).join(" · ");
+        const image = Array.isArray(result.content) && result.content.find(part =>
+          part?.type === "image" && ["image/jpeg", "image/png"].includes(part.mimeType) &&
+          typeof part.data === "string" && part.data.length <= 955736 && /^[A-Za-z0-9+/]+={0,2}$/.test(part.data));
+        if (image) {
+          elements.cover.src = `data:${image.mimeType};base64,${image.data}`;
+          elements.cover.hidden = false;
+        }
+        elements["open-web"].hidden = !links.web;
+        elements.status.textContent = "轻点按钮可请求打开网易云音乐；是否播放由 App 决定。";
+      }
+
+      function legacyResult() {
+        if (receivedResult) return;
+        const bridge = window.openai;
+        if (!bridge) return;
+        const envelope = bridge.toolResponseMetadata?.mcp_tool_result ??
+                         bridge.toolResponseMetadata?.call_tool_result;
+        if (envelope?.structuredContent || envelope?.isError) render(envelope);
+        else if (bridge.toolOutput) render({ structuredContent: bridge.toolOutput });
+        theme(bridge.theme);
+      }
+
+      function reportSize(useLegacyBridge = false) {
+        const bounds = elements.card.getBoundingClientRect();
+        const size = { width: Math.ceil(bounds.width), height: Math.ceil(bounds.height) };
+        if (lastSize?.width === size.width && lastSize?.height === size.height) return;
+        lastSize = size;
+        if (useLegacyBridge) window.openai?.notifyIntrinsicHeight?.(size.height);
+        else post({ method: "ui/notifications/size-changed", params: size });
+      }
+
+      function watchSize(useLegacyBridge) {
+        const update = () => reportSize(useLegacyBridge);
+        update();
+        if (typeof ResizeObserver === "function") {
+          resizeObserver = new ResizeObserver(update);
+          resizeObserver.observe(elements.card);
+        }
+      }
+
+      window.addEventListener("message", event => {
+        if (event.source !== host || (hostOrigin !== "*" && event.origin !== hostOrigin)) return;
+        const message = event.data;
+        if (message?.jsonrpc !== "2.0") return;
+        if (!message.method) {
+          const entry = requests.get(message.id);
+          if (!entry) return;
+          requests.delete(message.id);
+          clearTimeout(entry.timer);
+          if (message.error) entry.reject(message.error);
+          else {
+            if (message.id === 1 && event.origin && event.origin !== "null") hostOrigin = event.origin;
+            entry.resolve(message.result);
+          }
+          return;
+        }
+        if (message.method === "ui/notifications/tool-result") {
+          receivedResult = true;
+          render(message.params);
+        } else if (message.method === "ui/notifications/tool-cancelled") {
+          receivedResult = true;
+          render(null);
+        } else if (message.method === "ui/notifications/host-context-changed") {
+          theme(message.params?.theme);
+        } else if (message.method === "ui/resource-teardown" || message.method === "ping") {
+          if (message.method === "ui/resource-teardown") resizeObserver?.disconnect();
+          if (message.id !== undefined) post({ id: message.id, result: {} });
+        }
+      });
+
+      async function openLink(url) {
+        if (!url) return;
+        try {
+          let result;
+          if (typeof window.openai?.openExternal === "function") {
+            result = await window.openai.openExternal({ href: url, redirectUrl: false });
+          } else if (canOpenLinks) {
+            result = await request("ui/open-link", { url }, 15000);
+          } else {
+            throw new Error("Link opening is unavailable");
+          }
+          if (result === false || result?.isError) throw new Error("Host denied link opening");
+          elements.status.textContent = copyHelp;
+        } catch {
+          elements.status.textContent = `此客户端未能打开链接。${copyHelp}`;
+        }
+      }
+
+      elements["open-app"].addEventListener("click", event => {
+        if (event.isTrusted) void openLink(links?.app);
+      });
+      elements["open-web"].addEventListener("click", event => {
+        if (event.isTrusted) void openLink(links?.web);
+      });
+      elements.cover.addEventListener("error", () => { elements.cover.hidden = true; });
+      elements["copy-app"].addEventListener("click", async event => {
+        if (!event.isTrusted || !links) return;
+        const url = links.app;
+        try {
+          await navigator.clipboard.writeText(url);
+          elements.status.textContent = `已复制。${copyHelp}`;
+        } catch {
+          elements.handoff.value = url;
+          elements.handoff.hidden = false;
+          elements.handoff.focus();
+          elements.handoff.select();
+          elements.status.textContent = "请手动复制文本框中的链接。";
+        }
+      });
+
+      window.addEventListener("openai:set_globals", legacyResult);
+      legacyResult();
+      if (host !== window) {
+        request("ui/initialize", { protocolVersion: "2026-01-26",
+          appInfo: { name: "netease-iphone", version: "1.0.0" },
+          appCapabilities: { availableDisplayModes: ["inline"] } }, 4000).then(result => {
+          canOpenLinks = Boolean(result?.hostCapabilities?.openLinks);
+          theme(result?.hostContext?.theme);
+          post({ method: "ui/notifications/initialized", params: {} });
+          watchSize(false);
+        }).catch(() => {
+          legacyResult();
+          watchSize(true);
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

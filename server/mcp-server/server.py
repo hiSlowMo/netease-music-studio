@@ -1,0 +1,5065 @@
+#!/usr/bin/env python3
+"""NetEase Music Studio - a self-hosted MCP server for NetEase Cloud Music.
+
+Pure Python, zero required dependencies. It connects AI clients (ChatGPT web,
+Claude, local agents, ...) to the owner's NetEase account: playlists, listening
+history, liked songs, Private Radar, recommendations, lyrics, playback URLs and
+account writes.
+
+Based on Vael-KY/netease-music-mcp (MIT). The OAuth 2.1/PKCE layer is adapted
+from Rainlxyl/netease-music-mcp-safe (MIT). See NOTICE.md.
+
+License: MIT
+"""
+import argparse, http.server, ipaddress, json, os, re, ssl, sys, urllib.request, urllib.parse, urllib.error, threading, uuid, time, logging
+import base64, hashlib, hmac, math, queue, secrets, sqlite3, string, socketserver
+from collections import Counter
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from html import escape as html_escape
+from http.server import HTTPServer
+
+from listening import artist_change, event_timestamp, period_bounds, summarize
+from music_automation import CADENCES, WORKFLOWS, MusicScheduler, next_occurrence
+from music_state import MusicState
+from native_playback import NetEaseMacPlayer
+from oauth import (
+    AUDIO_LEVELS,
+    DEFAULT_SCOPES,
+    OAuthError,
+    OAuthProvider,
+    READ_SCOPE,
+    StreamTokenSigner,
+    WRITE_SCOPE,
+    normalize_public_url,
+    scope_set,
+)
+from music_metadata import SongMetadata, playback_track, preference_profile
+from playback import HostPlayer, PlaybackError
+from playback_bridge import BridgeError, PlaybackBridge, bridge_token, is_playback_call
+from playback_widget import HANDOFF_OUTPUT_SCHEMA, WIDGET_RESOURCE, WIDGET_TOOL_META, iphone_song_links, read_widget
+from playlist_cover import CoverError, read_image, upload_image
+from qrlogin import (
+    WebLoginManager,
+    create_qr_session,
+    poll_qr_session,
+    refresh_netease_cookie,
+    run_cli_qr_login,
+    run_cli_refresh_cookie,
+    save_cookie_to_env,
+)
+from together.lyrics import lines_at, timed_lines
+
+VERSION = "4.3.0"
+
+# --- .env loading ---
+_DOTENV_PATH = None
+
+def resolve_env_path():
+    """Path to the active .env file (loaded one, or project root .env by default)."""
+    if _DOTENV_PATH:
+        return _DOTENV_PATH
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(os.path.dirname(os.path.dirname(here)), '.env')
+
+def _load_dotenv():
+    """Load KEY=VALUE lines from a .env file; variables already in the environment win.
+
+    Done here instead of `export $(cat .env | xargs)`: a Cookie value contains spaces
+    and ';', which that shell idiom splits apart, silently dropping __csrf.
+    """
+    global _DOTENV_PATH
+    here = os.path.dirname(os.path.abspath(__file__))
+    for base in (os.getcwd(), os.path.dirname(os.path.dirname(here)), here):
+        path = os.path.join(base, '.env')
+        if not os.path.isfile(path):
+            continue
+        _DOTENV_PATH = path
+        for key, value in _read_env_file(path).items():
+            if key not in os.environ:
+                os.environ[key] = value
+        return
+
+def _read_env_file(path):
+    """Read KEY=VALUE pairs from a .env file without mutating the environment."""
+    values = {}
+    try:
+        with open(path, encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                key, _, value = line.partition('=')
+                key, value = key.strip(), value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                    value = value[1:-1]
+                if key:
+                    values[key] = value
+    except OSError:
+        pass
+    return values
+
+def _load_cli_env(path):
+    """Make --env <path> the authoritative credential source for CLI login commands."""
+    global NETEASE_COOKIE, NETEASE_CSRF, NETEASE_UID, _DOTENV_PATH
+    if not path:
+        return
+    target = os.path.abspath(os.path.expanduser(path))
+    _DOTENV_PATH = target
+    values = _read_env_file(target)
+    NETEASE_COOKIE = values.get("NETEASE_COOKIE", "")
+    NETEASE_CSRF = values.get("NETEASE_CSRF", "")
+    NETEASE_UID = values.get("NETEASE_UID", "")
+    os.environ["NETEASE_COOKIE"] = NETEASE_COOKIE
+    if NETEASE_CSRF:
+        os.environ["NETEASE_CSRF"] = NETEASE_CSRF
+    else:
+        os.environ.pop("NETEASE_CSRF", None)
+    if NETEASE_UID:
+        os.environ["NETEASE_UID"] = NETEASE_UID
+    else:
+        os.environ.pop("NETEASE_UID", None)
+
+_load_dotenv()
+
+# --- Configuration ---
+NETEASE_COOKIE = os.environ.get("NETEASE_COOKIE", "")
+NETEASE_CSRF = os.environ.get("NETEASE_CSRF", "")
+NETEASE_UID = os.environ.get("NETEASE_UID", "")  # optional; looked up automatically if empty
+PORT = int(os.environ.get("MCP_PORT", "3456"))
+HOST = os.environ.get("MCP_HOST", "0.0.0.0")
+# Optional shared secret. When set, every MCP request needs `Authorization: Bearer <token>`.
+# MCP_ACCESS_TOKEN is accepted as an alias used by Rainlxyl's OAuth implementation.
+AUTH_TOKEN = (os.environ.get("MCP_AUTH_TOKEN") or os.environ.get("MCP_ACCESS_TOKEN") or "").strip()
+ALLOW_UNAUTHENTICATED = os.environ.get("MCP_ALLOW_UNAUTHENTICATED", "false").lower() in ("1", "true", "yes", "on")
+# Browser origins allowed to call the server (comma-separated, exact match such as
+# https://chat.example.com). Requests without an Origin header (CLI clients, servers)
+# are not affected; localhost origins are always allowed.
+ALLOWED_ORIGINS = {o.strip().rstrip('/') for o in os.environ.get("MCP_ALLOWED_ORIGINS", "").split(',') if o.strip()}
+# Only enable behind a reverse proxy you control: it makes the /authorize rate
+# limiter use X-Forwarded-For instead of the proxy's address.
+TRUST_PROXY = os.environ.get("MCP_TRUST_PROXY", "false").lower() in ("1", "true", "yes", "on")
+LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+try:
+    TZ_OFFSET_HOURS = float(os.environ.get("NETEASE_TZ_OFFSET", "0"))  # timezone of timestamps in tool output
+except ValueError:
+    TZ_OFFSET_HOURS = 0.0
+
+# --- OAuth / read-only configuration ---
+# Set MCP_PUBLIC_URL and MCP_OAUTH_PASSWORD together to enable the browser OAuth
+# flow used by ChatGPT and other hosted MCP clients. The static bearer token above
+# keeps working for CLI clients.
+PUBLIC_URL = os.environ.get("MCP_PUBLIC_URL", "").strip().rstrip("/")
+OAUTH_PASSWORD = os.environ.get("MCP_OAUTH_PASSWORD", "")
+OAUTH_SIGNING_KEY = os.environ.get("MCP_OAUTH_SIGNING_KEY", "").strip()
+READ_ONLY = os.environ.get("MCP_READ_ONLY", "false").lower() in ("1", "true", "yes", "on")
+PLAYER_ENABLED = os.environ.get("MCP_PLAYER_ENABLED", "false").lower() in ("1", "true", "yes", "on")
+PLAYER_MPV = os.environ.get("MCP_PLAYER_MPV", "mpv")
+PLAYER_AUDIO_OUTPUT = os.environ.get("MCP_PLAYER_AUDIO_OUTPUT", "")
+PLAYER_LOG_HISTORY = os.environ.get("MCP_PLAYER_LOG_HISTORY", "true").lower() in ("1", "true", "yes", "on")
+PLAYER_MAC_ENABLED = os.environ.get("MCP_PLAYER_MAC_ENABLED", "false").lower() in ("1", "true", "yes", "on")
+PLAYBACK_BRIDGE_PORT = os.environ.get("MCP_PLAYBACK_BRIDGE_PORT", "").strip()
+PLAYBACK_BRIDGE_TOKEN_FILE = os.environ.get("MCP_PLAYBACK_BRIDGE_TOKEN_FILE", "").strip()
+AUTOMATION_ENABLED = os.environ.get("MCP_AUTOMATION_ENABLED", "false").lower() in ("1", "true", "yes", "on")
+HOST_PLAYER = None
+MAC_PLAYER = NetEaseMacPlayer()
+REMOTE_PLAYBACK = None
+MUSIC_SCHEDULER = None
+MUSIC_METADATA = SongMetadata()
+MUSIC_STATE = MusicState(os.environ.get("MCP_MUSIC_DB") or os.path.join(
+    os.path.dirname(resolve_env_path()), "data", "music-agent.sqlite"))
+PRIVATE_RADAR_ID = os.environ.get("NETEASE_PRIVATE_RADAR_ID", "3136952023").strip()
+AUTO_REFRESH = os.environ.get("NETEASE_AUTO_REFRESH", "false").lower() in ("1", "true", "yes", "on")
+try:
+    AUTO_REFRESH_HOURS = max(1.0, min(168.0, float(os.environ.get("NETEASE_AUTO_REFRESH_HOURS", "24"))))
+except ValueError:
+    AUTO_REFRESH_HOURS = 24.0
+def _derive_key(secret, purpose):
+    """Stretch a configured secret into a fixed 32-byte HMAC key.
+
+    Short legacy MCP_AUTH_TOKEN values therefore keep working, and the deployment
+    password is never used directly as a token-signing key.
+    """
+    return hashlib.sha256((purpose + "\0" + secret).encode()).digest()
+
+# One source secret for OAuth and stream tokens. MCP_OAUTH_SIGNING_KEY wins,
+# then MCP_AUTH_TOKEN; purposes are domain-separated below. With neither set, a
+# random per-process secret is used, so stream links die on restart.
+SIGNING_SECRET = OAUTH_SIGNING_KEY or AUTH_TOKEN or secrets.token_hex(32)
+OAUTH = None
+OAUTH_SCOPES = (READ_SCOPE,) if READ_ONLY else DEFAULT_SCOPES
+if PUBLIC_URL and OAUTH_PASSWORD:
+    try:
+        OAUTH = OAuthProvider(
+            public_url=PUBLIC_URL,
+            password=OAUTH_PASSWORD,
+            signing_key=_derive_key(SIGNING_SECRET, "netease-music-studio/oauth/signing/v1"),
+            scopes=OAUTH_SCOPES,
+        )
+        PUBLIC_URL = OAUTH.public_url
+    except ValueError as exc:
+        raise SystemExit(f"OAuth configuration error: {exc}") from None
+STREAM_SIGNER = StreamTokenSigner(
+    _derive_key(SIGNING_SECRET, "netease-music-studio/stream/signing/v1")
+)
+WEB_LOGIN = WebLoginManager(
+    signing_key=_derive_key(SIGNING_SECRET, "netease-music-studio/admin-login/signing/v1"),
+    oauth_provider=OAUTH,
+    static_token=AUTH_TOKEN,
+    secure_cookie=PUBLIC_URL.startswith("https://"),
+)
+
+def _web_login():
+    """Keep WebLoginManager synchronized with live auth globals (also helps tests)."""
+    WEB_LOGIN._oauth = OAUTH
+    WEB_LOGIN._static_token = AUTH_TOKEN
+    WEB_LOGIN._secure_cookie = PUBLIC_URL.startswith("https://")
+    return WEB_LOGIN
+
+logging.basicConfig(level=getattr(logging, LOG_LEVEL, logging.INFO),
+                    format='%(asctime)s [%(levelname)s] %(message)s')
+logger = logging.getLogger("mcp-netease")
+
+# --- Cookie / CSRF helpers ---
+# NetEase's web client always sends a full cookie jar (device ids, __csrf, ...), and its
+# gateway may reject incomplete cookies on playlist create/update. Missing cookies are
+# filled with defaults used by community NeteaseCloudMusicApi projects; whether this
+# resolves a particular 403 still needs an authenticated live test.
+# Whatever you put in NETEASE_COOKIE always wins; nothing you supplied is overridden.
+_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
+       'Chrome/124.0.0.0 Safari/537.36')
+
+def _parse_cookie(raw):
+    """'a=1; b=2' -> {'a': '1', 'b': '2'}. A bare value without '=' is taken as MUSIC_U."""
+    raw = (raw or '').strip()
+    if raw and '=' not in raw:
+        raw = 'MUSIC_U=' + raw
+    jar = {}
+    for part in raw.split(';'):
+        key, sep, value = part.strip().partition('=')
+        if sep and key:
+            jar[key] = value.strip()
+    return jar
+
+_DEVICE = {}
+
+def _device_cookies():
+    """A fake-but-consistent device identity, generated once per process."""
+    if not _DEVICE:
+        nuid = secrets.token_hex(16)
+        now_ms = int(time.time() * 1000)
+        tag = ''.join(secrets.choice(string.ascii_lowercase) for _ in range(6))
+        _DEVICE.update({
+            '__remember_me': 'true', 'ntes_kaola_ad': '1',
+            '_ntes_nuid': nuid, '_ntes_nnid': f'{nuid},{now_ms}',
+            'WNMCID': f'{tag}.{now_ms}.01.0', 'WEVNSM': '1.0.0',
+            'NMTID': '00O' + secrets.token_hex(19),
+            'os': 'pc', 'appver': '3.1.17.204416',
+            'osver': 'Microsoft-Windows-10-Professional-build-19045-64bit',
+            'channel': 'netease',
+        })
+    return _DEVICE
+
+_COOKIE_OVERRIDE = threading.local()
+_COOKIE_STATE_LOCK = threading.Lock()
+_COOKIE_GENERATION = 0
+
+def _cookie_state():
+    """Return an atomic snapshot of the active primary cookie, CSRF and generation."""
+    with _COOKIE_STATE_LOCK:
+        return NETEASE_COOKIE, NETEASE_CSRF, _COOKIE_GENERATION
+
+def current_cookie():
+    """The account cookie in use. Normally NETEASE_COOKIE; inside `using_cookie(...)` it is
+    that cookie instead, for this thread only (the Listen Together extension uses this to
+    act as a second account without touching the normal tools)."""
+    override = getattr(_COOKIE_OVERRIDE, 'value', None)
+    return NETEASE_COOKIE if override is None else override
+
+def apply_netease_cookie(cookie_str, csrf="", persist=True, env_path=None,
+                         expected_generation=None):
+    """Hot-reload NETEASE_COOKIE in memory, clear cached UID/stream URLs, and save .env."""
+    global NETEASE_COOKIE, NETEASE_CSRF, _COOKIE_GENERATION
+    cookie_str = (cookie_str or "").strip()
+    csrf = (csrf or "").strip()
+    if not cookie_str or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in cookie_str):
+        raise ValueError("invalid cookie value")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in csrf):
+        raise ValueError("invalid csrf value")
+    jar = _parse_cookie(cookie_str)
+    next_csrf = "" if "__csrf" in jar else csrf
+    saved_path = None
+    with _COOKIE_STATE_LOCK:
+        if expected_generation is not None and expected_generation != _COOKIE_GENERATION:
+            raise RuntimeError("active cookie changed during refresh")
+        NETEASE_COOKIE = cookie_str
+        NETEASE_CSRF = next_csrf
+        _COOKIE_GENERATION += 1
+        os.environ["NETEASE_COOKIE"] = cookie_str
+        if next_csrf:
+            os.environ["NETEASE_CSRF"] = next_csrf
+        else:
+            os.environ.pop("NETEASE_CSRF", None)
+        with _UID_CACHE_LOCK:
+            _UID_CACHE.clear()
+        with _STREAM_CACHE_LOCK:
+            _STREAM_CACHE.clear()
+        if persist:
+            saved_path = save_cookie_to_env(env_path or resolve_env_path(), cookie_str, next_csrf)
+    return saved_path
+
+def _active_cookie_and_csrf():
+    """Return (cookie_str, csrf_fallback) consistently even across hot reloads."""
+    override = getattr(_COOKIE_OVERRIDE, 'value', None)
+    if override is not None:
+        return override, _COOKIE_OVERRIDE.csrf
+    cookie, csrf, _ = _cookie_state()
+    return cookie, csrf
+
+class using_cookie:
+    """Use the given credentials for requests in this thread until the block exits."""
+    def __init__(self, cookie, csrf=""):
+        self.cookie = cookie
+        self.csrf = csrf
+
+    def __enter__(self):
+        self.previous = getattr(_COOKIE_OVERRIDE, 'value', None), getattr(_COOKIE_OVERRIDE, 'csrf', '')
+        _COOKIE_OVERRIDE.value = self.cookie
+        _COOKIE_OVERRIDE.csrf = self.csrf
+        return self
+
+    def __exit__(self, *exc):
+        _COOKIE_OVERRIDE.value, _COOKIE_OVERRIDE.csrf = self.previous
+        return False
+
+@contextmanager
+def _pinned_netease_cookie():
+    """Keep multi-step writes on one account, including a possible route fallback."""
+    if getattr(_COOKIE_OVERRIDE, 'value', None) is not None:
+        yield None
+        return
+    cookie, csrf, generation = _cookie_state()
+    with using_cookie(cookie, csrf):
+        yield generation
+
+def build_cookie_header():
+    cookie, csrf = _active_cookie_and_csrf()
+    jar = _parse_cookie(cookie)
+    if csrf and '__csrf' not in jar:
+        jar['__csrf'] = csrf  # the csrf_token we send must also be present as a cookie
+    for key, value in _device_cookies().items():
+        jar.setdefault(key, value)
+    return '; '.join(f'{k}={v}' for k, v in jar.items())
+
+def get_csrf():
+    cookie, csrf = _active_cookie_and_csrf()
+    return _parse_cookie(cookie).get('__csrf') or csrf or ''
+
+def _hint(*results):
+    """Short, actionable explanation for the usual failure codes."""
+    codes = {r.get('code') for r in results if isinstance(r, dict)}
+    if 403 in codes:
+        return ("403 illegal request: put the FULL Cookie header copied from music.163.com "
+                "(DevTools > Network > any request > Cookie) into NETEASE_COOKIE; "
+                "it must contain MUSIC_U and __csrf")
+    if 301 in codes:
+        return "Not logged in or session expired: refresh MUSIC_U / __csrf in NETEASE_COOKIE"
+    if -460 in codes or 460 in codes:
+        return "NetEase risk control flagged this server's IP or cookie; retry later or use the full browser cookie"
+    return None
+
+def _with_hint(result):
+    hint = _hint(result)
+    return dict(result, hint=hint) if hint else result
+
+def _netease_result(value):
+    if not isinstance(value, dict) or type(value.get('code')) is not int:
+        return {"code": -1, "error": "Invalid response from NetEase"}
+    return value
+
+def _http_error_result(path, e):
+    """Turn an HTTPError into a result dict that keeps NetEase's own error body."""
+    try:
+        with e:
+            raw = e.read().decode('utf-8', 'replace')
+    except Exception:
+        raw = ''
+    logger.error("NetEase HTTP %s [%s]", e.code, path.split('?', 1)[0])
+    try:
+        body = json.loads(raw)
+        if isinstance(body, dict):
+            if type(body.get('code')) is not int or body['code'] == 200:
+                body['code'] = e.code
+            body['http_status'] = e.code
+            return body
+    except ValueError:
+        pass
+    return {"code": e.code, "error": f"HTTP {e.code}: {e.reason}", "body": raw[:300]}
+
+# --- NetEase API Helper ---
+_SSL_CONTEXT = None
+_SSL_CONTEXT_LOCK = threading.Lock()
+_SYSTEM_CA_FILES = ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt")
+
+def _ssl_context():
+    """Default TLS context with fallback to the OS CA store when OpenSSL loaded none
+    (e.g. python.org macOS installers before Install Certificates.command is run)."""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is not None:
+        return _SSL_CONTEXT
+    with _SSL_CONTEXT_LOCK:
+        if _SSL_CONTEXT is not None:
+            return _SSL_CONTEXT
+        ctx = ssl.create_default_context()
+        if not ctx.cert_store_stats().get("x509_ca"):
+            for cafile in _SYSTEM_CA_FILES:
+                if os.path.isfile(cafile):
+                    try:
+                        ctx.load_verify_locations(cafile=cafile)
+                        break
+                    except OSError:
+                        continue
+        _SSL_CONTEXT = ctx
+        return _SSL_CONTEXT
+
+def _trusted_netease_url(url):
+    """True only for HTTPS URLs on music.163.com or its subdomains, with no userinfo."""
+    if not isinstance(url, str) or not url or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme != 'https' or parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or '').lower().rstrip('.')
+    if host != 'music.163.com' and not host.endswith('.music.163.com'):
+        return False
+    return port in (None, 443)
+
+ALLOW_PRIVATE_MEDIA = os.environ.get("MCP_ALLOW_PRIVATE_MEDIA", "false").lower() in ("1", "true", "yes", "on")
+
+def _valid_media_url(url):
+    """True only for plain HTTP/HTTPS media URLs with a public hostname and no userinfo."""
+    if (not isinstance(url, str) or not url or not url.isascii()
+            or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in url)):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and not 1 <= port <= 65535:
+        return False
+    if (parsed.scheme not in ('http', 'https') or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None):
+        return False
+    if not ALLOW_PRIVATE_MEDIA:
+        host = parsed.hostname.lower().rstrip('.')
+        if not host or '%' in host or '\\' in host:
+            return False
+        if host in ('localhost', 'localhost.localdomain') or host.endswith('.localhost'):
+            return False
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            if not address.is_global:
+                return False
+    return True
+
+class _NetEaseRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never forward NetEase account cookies across redirects to untrusted origins."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _trusted_netease_url(newurl):
+            raise urllib.error.URLError("Refused redirect to untrusted origin")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+class _MediaRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Only allow HTTP/HTTPS redirects for the media proxy (never file:// or ftp://)."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _valid_media_url(newurl):
+            raise urllib.error.URLError("Refused redirect to unsupported media URL")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+def _build_strict_opener(*handlers):
+    opener = urllib.request.OpenerDirector()
+    for handler in handlers:
+        opener.add_handler(handler)
+    return opener
+
+def _netease_urlopen(req, timeout=15):
+    """Open a cookie-bearing NetEase API request without allowing untrusted redirects."""
+    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    if not _trusted_netease_url(url):
+        raise urllib.error.URLError("Refused request to untrusted origin")
+    opener = _build_strict_opener(
+        urllib.request.ProxyHandler(),
+        urllib.request.HTTPSHandler(context=_ssl_context()),
+        _NetEaseRedirectHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        urllib.request.UnknownHandler(),
+    )
+    return opener.open(req, timeout=timeout)
+
+def _media_urlopen(req, timeout=20):
+    """Open an unauthenticated media CDN request (HTTP/HTTPS only)."""
+    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    if not _valid_media_url(url):
+        raise urllib.error.URLError("Unsupported media URL")
+    opener = _build_strict_opener(
+        urllib.request.ProxyHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(context=_ssl_context()),
+        _MediaRedirectHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        urllib.request.UnknownHandler(),
+    )
+    return opener.open(req, timeout=timeout)
+
+def netease_request(path, data=None, method='POST', *, timeout=15):
+    """Plain /api/ request (body not encrypted). Fine for public/read endpoints."""
+    url = f'https://music.163.com{path}'
+    headers = {
+        'Cookie': build_cookie_header(),
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': _UA,
+        'Referer': 'https://music.163.com/',
+    }
+    try:
+        if data:
+            body = urllib.parse.urlencode(data).encode()
+        else:
+            body = None
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        with _netease_urlopen(req, timeout=timeout) as resp:
+            return _netease_result(json.loads(resp.read()))
+    except urllib.error.HTTPError as e:
+        return _http_error_result(path, e)
+    except Exception as e:
+        logger.error("NetEase API error [%s]: %s", path.split('?', 1)[0], type(e).__name__)
+        return {"code": -1, "error": str(e)}
+
+# --- weapi Encryption (pure Python, zero dependencies) ---
+# Some endpoints (e.g. playlist creation) now reject plain /api/ requests.
+# NetEase's web client uses "weapi": AES-128-CBC twice + RSA on the key.
+# AES is implemented below in pure Python so the project stays dependency-free.
+
+_WEAPI_PRESET_KEY = b'0CoJUm6Qyw8W8jud'
+_WEAPI_IV = b'0102030405060708'
+_WEAPI_PUB_E = 0x010001
+_WEAPI_MODULUS = int(
+    '00e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa76d2e417629ec'
+    '4ee341f56135fccf695280104e0312ecbda92557c93870114af6c9d05c4f7f0c3685b7a46bee255932575cce10b424d8'
+    '13cfe4875d3e82047b97ddef52741d546b8e289dc6935b3ece0462db0a22b8e7', 16)
+
+def _rotl8(x, s):
+    return ((x << s) | (x >> (8 - s))) & 0xFF
+
+def _xtime(a):
+    return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
+
+def _build_sbox():
+    sbox = [0] * 256
+    p = q = 1
+    while True:
+        p = p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)
+        q ^= q << 1
+        q ^= q << 2
+        q ^= q << 4
+        q &= 0xFF
+        if q & 0x80:
+            q ^= 0x09
+        x = q ^ _rotl8(q, 1) ^ _rotl8(q, 2) ^ _rotl8(q, 3) ^ _rotl8(q, 4)
+        sbox[p] = x ^ 0x63
+        if p == 1:
+            break
+    sbox[0] = 0x63
+    return sbox
+
+_SBOX = _build_sbox()
+
+def _expand_key(key):
+    w = [list(key[i:i + 4]) for i in range(0, 16, 4)]
+    rcon = 1
+    for i in range(4, 44):
+        t = list(w[i - 1])
+        if i % 4 == 0:
+            t = t[1:] + t[:1]
+            t = [_SBOX[b] for b in t]
+            t[0] ^= rcon
+            rcon = _xtime(rcon)
+        w.append([w[i - 4][j] ^ t[j] for j in range(4)])
+    return [sum(w[r * 4:r * 4 + 4], []) for r in range(11)]
+
+def _encrypt_block(block, rks):
+    s = [b ^ k for b, k in zip(block, rks[0])]
+    for r in range(1, 11):
+        s = [_SBOX[b] for b in s]
+        s = [s[((i // 4 + i % 4) % 4) * 4 + i % 4] for i in range(16)]
+        if r != 10:
+            m = []
+            for c in range(4):
+                a = s[c * 4:c * 4 + 4]
+                t = a[0] ^ a[1] ^ a[2] ^ a[3]
+                m += [a[i] ^ t ^ _xtime(a[i] ^ a[(i + 1) % 4]) for i in range(4)]
+            s = m
+        s = [b ^ k for b, k in zip(s, rks[r])]
+    return s
+
+def _aes_cbc_encrypt(data, key, iv):
+    pad = 16 - len(data) % 16
+    data = data + bytes([pad]) * pad
+    rks = _expand_key(key)
+    prev = list(iv)
+    out = bytearray()
+    for i in range(0, len(data), 16):
+        prev = _encrypt_block([b ^ p for b, p in zip(data[i:i + 16], prev)], rks)
+        out += bytes(prev)
+    return bytes(out)
+
+def weapi_encrypt(payload):
+    """Encrypt a dict into weapi form fields {params, encSecKey}."""
+    text = json.dumps(payload).encode()
+    alphabet = string.ascii_letters + string.digits
+    secret = ''.join(secrets.choice(alphabet) for _ in range(16)).encode()
+    first = base64.b64encode(_aes_cbc_encrypt(text, _WEAPI_PRESET_KEY, _WEAPI_IV))
+    params = base64.b64encode(_aes_cbc_encrypt(first, secret, _WEAPI_IV)).decode()
+    rs = pow(int(secret[::-1].hex(), 16), _WEAPI_PUB_E, _WEAPI_MODULUS)
+    return {'params': params, 'encSecKey': format(rs, 'x').zfill(256)}
+
+def _weapi_request(path, payload=None):
+    """Make an authenticated weapi request and return (json_dict, set_cookie_headers)."""
+    csrf = get_csrf()
+    payload = dict(payload or {}, csrf_token=csrf)
+    url = f'https://music.163.com/weapi{path}?csrf_token={urllib.parse.quote(csrf, safe="")}'
+    headers = {
+        'Cookie': build_cookie_header(),
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': _UA,
+        'Referer': 'https://music.163.com/',
+        'Origin': 'https://music.163.com',
+    }
+    try:
+        body = urllib.parse.urlencode(weapi_encrypt(payload)).encode()
+        req = urllib.request.Request(url, data=body, headers=headers, method='POST')
+        with _netease_urlopen(req, timeout=15) as resp:
+            set_cookies = resp.headers.get_all('Set-Cookie') or []
+            return _netease_result(json.loads(resp.read())), set_cookies
+    except urllib.error.HTTPError as e:
+        return _http_error_result(f'/weapi{path}', e), []
+    except Exception as e:
+        logger.error("NetEase weapi error [%s]: %s", path.split('?', 1)[0], type(e).__name__)
+        return {"code": -1, "error": str(e)}, []
+
+def netease_weapi(path, payload=None):
+    """Make an authenticated weapi (encrypted) request. path like '/playlist/create'."""
+    return _weapi_request(path, payload)[0]
+
+# --- eapi (the mobile/desktop client format; used by Listen Together and private messages) ---
+_EAPI_KEY = b'e82ckenh8dichen8'
+_EAPI_UA = 'NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)'
+_EAPI_DEVICE_ID = secrets.token_hex(26).upper()
+
+def _aes_ecb_encrypt(data, key):
+    pad = 16 - len(data) % 16
+    data = data + bytes([pad]) * pad
+    rks = _expand_key(key)
+    out = bytearray()
+    for i in range(0, len(data), 16):
+        out += bytes(_encrypt_block(list(data[i:i + 16]), rks))
+    return bytes(out)
+
+def eapi_encrypt(api_path, payload):
+    """Encrypt a dict for an eapi endpoint. api_path is the '/api/...' form of the route."""
+    text = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+    digest = hashlib.md5(f'nobody{api_path}use{text}md5forencrypt'.encode()).hexdigest()
+    data = f'{api_path}-36cd479b6b5-{text}-36cd479b6b5-{digest}'.encode()
+    return {'params': _aes_ecb_encrypt(data, _EAPI_KEY).hex().upper()}
+
+def netease_eapi(api_path, payload=None):
+    """Make an eapi request. api_path like '/api/listen/together/heartbeat'."""
+    jar = _parse_cookie(current_cookie())
+    device = _device_cookies()
+    now_ms = int(time.time() * 1000)
+    header = {
+        'osver': jar.get('osver', device['osver']), 'deviceId': _EAPI_DEVICE_ID,
+        'os': jar.get('os', device['os']), 'appver': jar.get('appver', device['appver']),
+        'versioncode': '140', 'mobilename': '', 'buildver': str(now_ms)[:10],
+        'resolution': '1920x1080', '__csrf': get_csrf(), 'channel': jar.get('channel', device['channel']),
+        'requestId': f'{now_ms}_{secrets.randbelow(1000):04d}',
+    }
+    if jar.get('MUSIC_U'):
+        header['MUSIC_U'] = jar['MUSIC_U']
+    body = dict(payload or {}, header=header, e_r=False)
+    url = 'https://interface.music.163.com/eapi/' + api_path[len('/api/'):]
+    headers = {
+        'Cookie': '; '.join(f'{urllib.parse.quote(k)}={urllib.parse.quote(str(v))}' for k, v in header.items()),
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': _EAPI_UA,
+    }
+    try:
+        data = urllib.parse.urlencode(eapi_encrypt(api_path, body)).encode()
+        req = urllib.request.Request(url, data=data, headers=headers, method='POST')
+        with _netease_urlopen(req, timeout=15) as resp:
+            return _netease_result(json.loads(resp.read()))
+    except urllib.error.HTTPError as e:
+        return _http_error_result(f'/eapi{api_path[4:]}', e)
+    except Exception as e:
+        logger.error("NetEase eapi error [%s]: %s", api_path, type(e).__name__)
+        return {"code": -1, "error": str(e)}
+
+# Codes meaning "the gateway refused this route/format" (worth trying the other route),
+# as opposed to business errors such as 502 "song already in playlist".
+_ROUTE_FAILURES = {-1, 400, 403, 404, 405}
+
+def _write_outcome_unknown(result):
+    status = result.get('http_status')
+    return result['code'] in (-1, 408, 504) or (type(status) is int and 500 <= status < 600)
+
+def write_call(path, payload):
+    """Write operation: encrypted weapi first, then the old plain /api/ route as fallback.
+
+    On total failure returns {"code", "weapi", "legacy", "hint"} for the caller to report.
+    """
+    unknown_hint = "Write outcome unknown. Check NetEase before retrying."
+    primary = _netease_result(netease_weapi(path, payload))
+    if primary.get('code') == 200:
+        return primary
+    # A transport failure does not prove the write failed. Retrying through another
+    # route could create the same playlist twice.
+    if _write_outcome_unknown(primary):
+        return dict(primary, hint=unknown_hint)
+    if primary.get('code') not in _ROUTE_FAILURES:
+        return _with_hint(primary)
+    logger.warning(f"weapi {path} failed (code {primary.get('code')}), trying legacy route")
+    csrf = get_csrf()
+    legacy = _netease_result(netease_request(
+        f'/api{path}?csrf_token={urllib.parse.quote(csrf, safe="")}', dict(payload, csrf_token=csrf)))
+    if legacy.get('code') == 200:
+        return legacy
+    hint = unknown_hint if _write_outcome_unknown(legacy) else _hint(primary, legacy)
+    return {"code": primary.get('code'), "weapi": primary, "legacy": legacy, "hint": hint}
+
+def read_call(path, payload=None, legacy_get=None):
+    """Read operation: weapi first; optionally fall back to a plain GET of the old route."""
+    primary = _netease_result(netease_weapi(path, payload))
+    if primary.get('code') == 200:
+        return primary
+    if legacy_get and primary.get('code') in _ROUTE_FAILURES:
+        logger.warning(f"weapi {path} failed (code {primary.get('code')}), trying legacy route")
+        legacy = _netease_result(netease_request(legacy_get, method='GET'))
+        if legacy.get('code') == 200:
+            return legacy
+        return {"code": primary.get('code'), "weapi": primary, "legacy": legacy, "hint": _hint(primary, legacy)}
+    return _with_hint(primary)
+
+_UID_CACHE = {}
+_UID_CACHE_LOCK = threading.Lock()
+
+def get_uid():
+    """Logged-in user id: NETEASE_UID if set, else looked up once and cached."""
+    if getattr(_COOKIE_OVERRIDE, 'value', None) is not None:
+        return _lookup_uid()
+    with _COOKIE_STATE_LOCK:
+        if NETEASE_UID:
+            return NETEASE_UID
+        generation = _COOKIE_GENERATION
+    with _UID_CACHE_LOCK:
+        cached = _UID_CACHE.get('uid')
+        if cached and cached[0] == generation:
+            return cached[1]
+    uid = _lookup_uid()
+    if uid:
+        with _COOKIE_STATE_LOCK:
+            if generation != _COOKIE_GENERATION:
+                current_uid = NETEASE_UID
+            else:
+                current_uid = None
+        if generation != _COOKIE_GENERATION:
+            return current_uid or _lookup_uid()
+        with _COOKIE_STATE_LOCK:
+            with _UID_CACHE_LOCK:
+                _UID_CACHE['uid'] = (generation, uid)
+    return uid
+
+def _lookup_uid():
+    attempts = (
+        lambda: netease_weapi('/nuser/account/get', {}),
+        lambda: netease_weapi('/w/nuser/account/get', {}),
+        lambda: netease_request('/api/w/nuser/account/get', method='GET'),
+    )
+    for attempt in attempts:
+        result = attempt()
+        if result.get('code') == 200:
+            uid = (_positive_int(_object(result.get('account')).get('id'))
+                   or _positive_int(_object(result.get('profile')).get('userId')))
+            if uid:
+                return str(uid)
+    return None
+
+def _fmt_time(value):
+    """Epoch seconds or milliseconds -> 'YYYY-MM-DD HH:MM UTC+8' ('?' if missing)."""
+    try:
+        ts = float(value)
+        if ts <= 0:
+            return '?'
+        if ts > 1e11:
+            ts /= 1000
+        formatted = time.strftime('%Y-%m-%d %H:%M', time.gmtime(ts + TZ_OFFSET_HOURS * 3600))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return '?'
+    label = 'UTC' if TZ_OFFSET_HOURS == 0 else f'UTC{TZ_OFFSET_HOURS:+g}'
+    return f'{formatted} {label}'
+
+# --- Playback URLs / stream capability tokens ---
+_STREAM_CACHE = {}
+_STREAM_CACHE_LOCK = threading.Lock()
+_STREAM_CACHE_TTL = 5 * 60
+
+def _account_cache_generation():
+    if getattr(_COOKIE_OVERRIDE, 'value', None) is not None:
+        return None
+    with _COOKIE_STATE_LOCK:
+        return _COOKIE_GENERATION
+
+def _bounded_int(value, default, low, high):
+    """Parse an optional numeric parameter and clamp it to [low, high]."""
+    if value is None or value == '' or isinstance(value, bool):
+        return default
+    if isinstance(value, str):
+        value = value.strip()
+        if not value.isascii():
+            return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(low, min(high, number))
+
+def _positive_int(value):
+    """Normalize an ID to a positive ASCII integer, or None if it is not one."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 < value < 10 ** 20 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) > 20 or not (text.isascii() and text.isdigit()):
+            return None
+        number = int(text)
+        return number if number > 0 else None
+    return None
+
+_positive_song_id = _positive_int
+
+def _playback_base():
+    """Absolute base for stream/player links; usable even without a public URL."""
+    if PUBLIC_URL:
+        return PUBLIC_URL
+    host = HOST if HOST not in ("0.0.0.0", "::", "") else "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{PORT}"
+
+def resolve_song_url(song_id, level="standard"):
+    """Resolve a temporary CDN URL for a song. Returns {url, br, size, type, ...} or {error}.
+
+    NetEase rotates player URLs; cache them briefly so an <audio> element issuing
+    several Range requests does not hit the API every time.
+    """
+    if level not in AUDIO_LEVELS:
+        return {"error": f"level must be one of: {', '.join(AUDIO_LEVELS)}"}
+    song_id = _positive_song_id(song_id)
+    if song_id is None:
+        return {"error": "song_id must be a positive integer"}
+    cache_key = (song_id, level)
+    now = time.time()
+    generation = _account_cache_generation()
+    if generation is not None:
+        with _STREAM_CACHE_LOCK:
+            cached = _STREAM_CACHE.get(cache_key)
+            if (isinstance(cached, tuple) and len(cached) == 2
+                    and cached[0] == generation and cached[1].get("expires", 0) > now):
+                return dict(cached[1])
+    encoded_ids = urllib.parse.quote(json.dumps([song_id]))
+    encode_type = "flac" if level in ("lossless", "hires") else "mp3"
+    attempts = (
+        lambda: netease_request(
+            f'/api/song/enhance/player/url/v1?ids={encoded_ids}&level={level}&encodeType={encode_type}',
+            method='GET'),
+        lambda: netease_weapi('/song/enhance/player/url/v1',
+                              {'ids': json.dumps([song_id]), 'level': level,
+                               'encodeType': encode_type}),
+        lambda: netease_request(
+            f'/api/song/enhance/player/url?ids={encoded_ids}&br=320000', method='GET'),
+    )
+    detail = None
+    for attempt in attempts:
+        result = attempt()
+        if not isinstance(result, dict):
+            continue
+        data = _record_list(result.get('data'))
+        first = data[0] if data else {}
+        if result.get('code') == 200 and first.get('url'):
+            source_url = str(first['url'])
+            if not _valid_media_url(source_url):
+                detail = first or result
+                continue
+            url = source_url
+            if PUBLIC_URL.startswith('https://') and source_url.startswith('http://'):
+                url = 'https://' + source_url[len('http://'):]
+            out = {
+                "song_id": song_id,
+                "url": url,
+                "br": first.get('br'),
+                "size": first.get('size'),
+                "type": first.get('type'),
+                "level": first.get('level') or level,
+                "expires": now + _STREAM_CACHE_TTL,
+                "expires_in": _STREAM_CACHE_TTL,
+            }
+            if url != source_url:
+                # The server-side proxy should keep using the CDN's original
+                # scheme; the HTTPS rewrite is only for direct client playback.
+                out["source_url"] = source_url
+            trial = first.get('freeTrialInfo')
+            if trial:
+                out["free_trial"] = True
+                out["trial_info"] = trial
+            if generation is not None:
+                with _COOKIE_STATE_LOCK:
+                    if generation == _COOKIE_GENERATION:
+                        with _STREAM_CACHE_LOCK:
+                            _STREAM_CACHE[cache_key] = (generation, out)
+                            if len(_STREAM_CACHE) > 512:
+                                _STREAM_CACHE.pop(next(iter(_STREAM_CACHE)))
+            return dict(out)
+        detail = first or result
+    reason = "No playable URL returned"
+    if isinstance(detail, dict):
+        code = detail.get('code')
+        if code in (-110, 403):
+            reason = "This song is not playable for this account (VIP, copyright, or login required)"
+        elif detail.get('freeTrialInfo'):
+            reason = "Only a free-trial clip is available for this account"
+    return {"error": reason, "detail": detail}
+
+def stream_url_for(song_id, level="standard", ttl=3600):
+    """A signed, short-lived URL for the Range-capable /stream proxy."""
+    song_id = _positive_song_id(song_id)
+    if song_id is None:
+        return None, "song_id must be a positive integer"
+    try:
+        token = STREAM_SIGNER.sign(song_id, level, ttl)
+    except ValueError as exc:
+        return None, str(exc)
+    path = f'/stream/{song_id}?token={urllib.parse.quote(token)}'
+    return _playback_base() + path, None
+
+def player_url_for(song_id, level="standard", title="", artist="", ttl=3600):
+    song_id = _positive_song_id(song_id)
+    if song_id is None:
+        return None, "song_id must be a positive integer"
+    try:
+        token = STREAM_SIGNER.sign(song_id, level, ttl)
+    except ValueError as exc:
+        return None, str(exc)
+    query = urllib.parse.urlencode({
+        "song_id": str(song_id),
+        "token": token,
+        "title": title or "",
+        "artist": artist or "",
+    })
+    return _playback_base() + "/player?" + query, None
+
+def playback_payload(song_id, level="standard", title="", artist=""):
+    """URLs and metadata for one song; used by play_music and get_song_url."""
+    resolved = resolve_song_url(song_id, level)
+    if resolved.get("error"):
+        # Use the top-level `error` key so call_tool marks the MCP result isError.
+        return {"error": resolved["error"], "detail": resolved.get("detail")}
+    stream_url, stream_error = stream_url_for(song_id, level)
+    player_url, player_error = player_url_for(song_id, level, title, artist)
+    out = {
+        "url": resolved["url"],
+        "stream_url": stream_url,
+        "player_url": player_url,
+        "level": resolved.get("level", level),
+        "br": resolved.get("br"),
+        "size": resolved.get("size"),
+        "type": resolved.get("type"),
+        "expires_in": resolved.get("expires_in"),
+    }
+    if resolved.get("free_trial"):
+        out["free_trial"] = True
+        if resolved.get("trial_info") is not None:
+            out["trial_info"] = resolved["trial_info"]
+    if stream_error:
+        out["stream_error"] = stream_error
+    if player_error:
+        out["player_error"] = player_error
+    return out
+
+# --- Tool Implementations ---
+
+def _object(value):
+    return value if isinstance(value, dict) else {}
+
+def _record_list(value, *, id_key=None):
+    """Keep usable rows and distinguish invalid responses from an empty list."""
+    if not isinstance(value, list):
+        return None
+    records = [item for item in value if isinstance(item, dict)
+               and (id_key is None or _positive_int(item.get(id_key)) is not None)]
+    return records if records or not value else None
+
+def _artist_names(artists):
+    """Join artist names safely even when NetEase returns null entries or null names."""
+    return ', '.join(str(artist.get('name') or '?') for artist in _artist_relation_artists(artists))
+
+def _search_results(query, limit, search_type, field, count_field, *, offset=0, id_key='id'):
+    params = urllib.parse.urlencode({'s': query, 'type': search_type, 'limit': limit, 'offset': offset})
+    result = netease_request(f'/api/search/get?{params}', method='GET')
+    if result.get('code') != 200:
+        return None, None, {"error": "Search failed", "detail": result}
+    payload = _object(result.get('result'))
+    total = payload.get(count_field)
+    raw_items = payload.get(field)
+    entries = _record_list(raw_items, id_key=id_key)
+    if entries is None and raw_items is None and type(total) is int and total == 0:
+        entries = []
+    if entries is None:
+        return None, None, {"error": "Invalid search response from NetEase"}
+    return entries[:limit], total if type(total) is int and total >= 0 else len(entries), None
+
+def search_song(params):
+    """Search songs by keyword."""
+    raw_query = params.get('query')
+    query = raw_query.strip() if isinstance(raw_query, str) else ''
+    if not query:
+        return {"error": "query required"}
+    limit = _bounded_int(params.get('limit'), 5, 1, 10)
+    songs, _, error = _search_results(query, limit, 1, 'songs', 'songCount')
+    if error:
+        return error
+    output = []
+    for i, s in enumerate(songs, 1):
+        artists = _artist_names(s.get('artists'))
+        output.append(f"{i}. {s.get('name') or '?'} - {artists} (ID:{s.get('id')})")
+    return {"results": output}
+
+def play_music(params):
+    """Search a song and return a playable URL plus a browser-player link."""
+    raw_query = params.get('query')
+    query = raw_query.strip() if isinstance(raw_query, str) else ''
+    if not query:
+        return {"error": "query required"}
+    songs, _, error = _search_results(query, 1, 1, 'songs', 'songCount')
+    if error:
+        return error
+    if not songs:
+        return {"error": "No songs found"}
+    s = songs[0]
+    artists = _artist_names(s.get('artists'))
+    out = {
+        "title": s.get('name') or '?',
+        "artist": artists,
+        "id": s.get('id'),
+        "link": f"https://music.163.com/#/song?id={s.get('id')}",
+    }
+    out.update(playback_payload(s.get('id'), title=s.get('name') or '', artist=artists))
+    return out
+
+def get_play_history(params):
+    """Get play history (weekly or all-time)."""
+    all_time = str(params.get('all_time', 'false')).lower() == 'true'
+    limit = _bounded_int(params.get('limit'), 30, 1, 500)
+    uid = get_uid()
+    if not uid:
+        return {"error": "Cannot determine user ID (MUSIC_U missing or expired?)"}
+    # This endpoint needs the uid and is served over weapi only (a plain GET answers 400);
+    # it has no limit parameter, so `limit` is applied locally.
+    result = netease_weapi('/v1/play/record', {'uid': uid, 'type': 0 if all_time else 1})
+    if result.get('code') != 200:
+        return {"error": "Failed to get play history", "detail": _with_hint(result)}
+    records = _play_records(result, all_time)
+    if records is None:
+        return {"error": "Invalid play history response from NetEase"}
+    output = []
+    for i, r in enumerate(records[:limit], 1):
+        song = r['song']
+        artists = _artist_names(song.get('ar'))
+        # playCount is the real number of plays; score is NetEase's 0-100 ranking weight
+        output.append(f"{i}. {song.get('name') or '?'} - {artists} (plays: {r.get('playCount', 0)}, ID:{song.get('id')})")
+    return {"history": output}
+
+def _play_records(result, all_time):
+    if _object(result).get('code') != 200:
+        return None
+    raw_records = result.get('allData' if all_time else 'weekData')
+    if not isinstance(raw_records, list):
+        return None
+    records = [record for record in raw_records
+               if _positive_int(_object(_object(record).get('song')).get('id')) is not None]
+    return records if records or not raw_records else None
+
+def get_listening_profile(params):
+    """Summarise listening taste from the play-history rankings."""
+    uid = get_uid()
+    if not uid:
+        return {"error": "Cannot determine user ID (MUSIC_U missing or expired?)"}
+    top_n = _bounded_int(params.get('top'), 10, 1, 30)
+    profile = {}
+    for label, all_time in (('this_week', False), ('all_time', True)):
+        result = netease_weapi('/v1/play/record', {'uid': uid, 'type': 0 if all_time else 1})
+        if result.get('code') != 200:
+            profile[label] = {"error": "Failed to get play history", "detail": _with_hint(result)}
+            continue
+        records = _play_records(result, all_time)
+        profile[label] = ({"error": "Invalid play history response from NetEase"}
+                          if records is None else summarise_play_records(records, top_n))
+    return profile
+
+def summarise_play_records(records, top_n=10):
+    """Aggregate play-history records into top artists, albums and songs."""
+    artists, albums = Counter(), Counter()
+    songs = []
+    total = 0
+    for r in records:
+        song = r['song']
+        plays = _bounded_int(r.get('playCount'), 0, 0, 10 ** 9)
+        total += plays
+        for artist in _artist_relation_artists(song.get('ar')):
+            name = artist.get('name')
+            if isinstance(name, str) and name:
+                artists[name] += plays
+        album = _object(song.get('al')).get('name')
+        if isinstance(album, str) and album:
+            albums[album] += plays
+        names = _artist_names(song.get('ar'))
+        songs.append((plays, f"{song.get('name') or '?'} - {names}"))
+    songs.sort(key=lambda item: -item[0])
+    return {
+        "songs_counted": len(records), "total_plays": total,
+        "top_artists": [f"{name} ({n} plays)" for name, n in artists.most_common(top_n)],
+        "top_albums": [f"{name} ({n} plays)" for name, n in albums.most_common(top_n)],
+        "top_songs": [f"{title} ({n} plays)" for n, title in songs[:top_n]],
+    }
+
+def _recent_plays(limit):
+    # `limit` must be in the (encrypted) request body; in the URL the server ignores it
+    # and returns its default page, so the result is also trimmed locally.
+    return read_call('/play-record/song/list', {'limit': limit},
+                     legacy_get=f'/api/play-record/song/list?limit={limit}')
+
+def _recent_records(result):
+    if _object(result).get('code') != 200:
+        return None
+    raw_records = _object(result.get('data')).get('list')
+    if not isinstance(raw_records, list):
+        return None
+    records = []
+    for record in raw_records:
+        if isinstance(record, dict):
+            song = _object(record.get('data', record))
+            if _positive_int(song.get('id')) is not None:
+                records.append((record, song))
+    return records if records or not raw_records else None
+
+def get_recent_plays(params):
+    """Get actual recent play events with timestamps."""
+    limit = _bounded_int(params.get('limit'), 100, 1, 300)
+    result = _recent_plays(limit)
+    if result.get('code') != 200:
+        return {"error": "Failed to get recent plays", "detail": result}
+    records = _recent_records(result)
+    if records is None:
+        return {"error": "Invalid recent plays response from NetEase"}
+    records = records[:limit]
+    output = []
+    without_time = 0
+    for i, (r, song) in enumerate(records, 1):
+        artists = _artist_names(song.get('ar'))
+        play_time = event_timestamp(r)
+        if play_time is None:
+            without_time += 1
+        output.append(f"{i}. {song.get('name', '?')} - {artists} (ID:{song.get('id')}) [{_fmt_time(play_time)}]")
+    out = {"recent_plays": output}
+    if records and without_time == len(records):
+        # None of the known timestamp fields exist: report the real field names so it can be fixed
+        out["debug_record_keys"] = sorted(records[0][0].keys())
+    return out
+
+def _listening_entry(song, song_id, timestamp, seconds=None):
+    album = _object(song.get("al") or song.get("album")).get("name")
+    return {"song_id": song_id, "at": timestamp, "seconds": seconds,
+            "name": song.get("name") or f"Song {song_id}",
+            "artists": tuple(dict.fromkeys(_song_artist_names(song))),
+            "album": album if isinstance(album, str) else None}
+
+def get_listening_report(params):
+    """Compare calendar periods using timestamped NetEase rows and measured host starts."""
+    period = params.get("period", "month")
+    source = params.get("source", "both")
+    if period not in ("month", "year"):
+        return {"error": "period must be month or year"}
+    if source not in ("both", "netease_recent", "mcp_host"):
+        return {"error": "source must be both, netease_recent or mcp_host"}
+    try:
+        previous, current, end = period_bounds(period, params.get("date"), TZ_OFFSET_HOURS)
+    except (ValueError, OSError) as error:
+        return {"error": str(error)}
+    start_ts, current_ts, end_ts = previous.timestamp(), current.timestamp(), end.timestamp()
+    top = _bounded_int(params.get("top"), 10, 1, 30)
+    generation = _account_cache_generation()
+    sources = {}
+    if source in ("both", "netease_recent"):
+        records = _recent_records(_recent_plays(300))
+        if records is None:
+            sources["netease_recent"] = {"error": "NetEase recent plays are unavailable."}
+        else:
+            timed = [_listening_entry(song, _positive_int(song["id"]), timestamp)
+                     for record, song in records[:300] if (timestamp := event_timestamp(record)) is not None]
+            sources["netease_recent"] = {"entries": timed, "coverage": {
+                "observations_fetched": min(len(records), 300), "timestamps_missing": min(len(records), 300) - len(timed),
+                "oldest": min((entry["at"] for entry in timed), default=None),
+                "newest": max((entry["at"] for entry in timed), default=None), "complete_period": False,
+                "unit": "rows returned by the NetEase recent-play snapshot",
+            }}
+    if source in ("both", "mcp_host"):
+        uid = _verified_playback_uid()
+        if uid is None:
+            sources["mcp_host"] = {"error": "An active NetEase account is required for host playback history."}
+        else:
+            try:
+                rows, oldest, newest, limited = MUSIC_STATE.recent_plays(uid, start_ts, end_ts)
+            except (OSError, sqlite3.Error):
+                sources["mcp_host"] = {"error": "Host playback history is unavailable."}
+            else:
+                unique = list(dict.fromkeys(int(row["song_id"]) for row in rows))[:500]
+                details = {int(song["id"]): song for song in _song_details(unique)}
+                sources["mcp_host"] = {
+                    "entries": [_listening_entry(details.get(int(row["song_id"]), {}), int(row["song_id"]),
+                                                 row["started_at"], row["seconds"]) for row in rows],
+                    "coverage": {"oldest": oldest, "newest": newest, "query_limit_reached": limited,
+                                 "complete_period": False, "unit": "host playback starts",
+                                 "starts_attributed_to": "period of start"},
+                }
+    song_frequency = Counter(entry["song_id"] for result in sources.values()
+                             for entry in result.get("entries", []) if start_ts <= entry["at"] < end_ts)
+    metadata = MUSIC_METADATA.get_many(_CORE_REF, [song_id for song_id, _ in song_frequency.most_common(8)])
+    for name, result in sources.items():
+        if "error" in result:
+            continue
+        entries = result.pop("entries")
+        for field in ("oldest", "newest"):
+            value = result["coverage"][field]
+            result["coverage"][field] = _fmt_time(value) if value else None
+        now_events = [entry for entry in entries if current_ts <= entry["at"] < end_ts]
+        previous_events = [entry for entry in entries if start_ts <= entry["at"] < current_ts]
+        summary, artists = summarize(now_events, current.tzinfo, metadata, top, measured=name == "mcp_host")
+        earlier, prior_artists = summarize(previous_events, current.tzinfo, metadata, top,
+                                            measured=name == "mcp_host")
+        result.update(current=summary, previous=earlier, artist_share_change=artist_change(
+            artists, prior_artists, len(now_events), len(previous_events), top))
+    if _account_cache_generation() != generation:
+        return {"error": "NetEase credentials changed during the listening report. Try again."}
+    report = {"period": period, "start": current.isoformat(), "end_exclusive": end.isoformat(),
+              "previous_start": previous.isoformat(), "sources": sources, "style_lookup_limit": 8}
+    if all("error" in result for result in sources.values()):
+        report["error"] = "None of the requested listening sources are available."
+    return report
+
+def _daily_songs(result):
+    if _object(result).get('code') != 200:
+        return None
+    raw_songs = _object(result.get('data')).get('dailySongs', result.get('recommend'))
+    return _record_list(raw_songs, id_key='id')
+
+def daily_recommend(params):
+    """Get daily personalized recommendations."""
+    result = netease_request('/api/v3/discovery/recommend/songs', method='GET')
+    if not result or result.get('code') != 200:
+        return {"error": "Failed to get recommendations", "detail": result}
+    songs = _daily_songs(result)
+    if songs is None:
+        return {"error": "Invalid daily recommendations response from NetEase"}
+    output = []
+    for i, s in enumerate(songs, 1):
+        artists = _artist_names(s.get('ar'))
+        output.append(f"{i}. {s.get('name') or '?'} - {artists} (ID:{s.get('id')})")
+    return {"recommendations": output}
+
+def list_my_playlists(params):
+    """List all playlists of the logged-in user."""
+    uid = get_uid()
+    if not uid:
+        return {"error": "Cannot determine user ID"}
+    result = netease_request(
+        f'/api/user/playlist?uid={urllib.parse.quote(str(uid), safe="")}&limit=1000&offset=0',
+        method='GET')
+    if not result or result.get('code') != 200:
+        return {"error": "Failed to get playlists"}
+    playlists = _record_list(result.get('playlist'), id_key='id')
+    if playlists is None:
+        return {"error": "Invalid playlist list returned by NetEase"}
+    output = []
+    for p in playlists:
+        owner = "mine" if str(_object(p.get('creator')).get('userId')) == str(uid) else "collected"
+        description = p.get('description')
+        suffix = f" | {description[:30]}" if isinstance(description, str) and description else ""
+        output.append(f"ID:{p['id']} | {p.get('name') or '?'} | {p.get('trackCount', 0)} songs ({owner}){suffix}")
+    return {"playlists": output}
+
+def _parse_song_id_list(value):
+    """Parse a comma-separated song ID list, returning None if any item is invalid."""
+    if value in (None, '') or isinstance(value, bool):
+        return None
+    ids = [_positive_int(part.strip()) for part in str(value).split(',') if part.strip()]
+    if not ids or any(song_id is None for song_id in ids):
+        return None
+    return ids
+
+def _id_array(value, limit=100):
+    if not isinstance(value, list) or len(value) > limit:
+        return None
+    ids = [_positive_int(item) for item in value]
+    return None if None in ids else ids
+
+def _playlist_details(playlist_id):
+    result = netease_request(f'/api/v6/playlist/detail?id={playlist_id}', method='GET')
+    if not isinstance(result, dict) or result.get('code') != 200:
+        return None, {"error": "Failed to get playlist detail", "detail": result}
+    playlist = result.get('playlist')
+    if not isinstance(playlist, dict) or ('id' in playlist and _positive_int(playlist['id']) != playlist_id):
+        return None, {"error": "Invalid playlist detail returned by NetEase"}
+    return playlist, None
+
+def _playlist_snapshot(playlist_id):
+    """Read and validate the entire ordered track list before a playlist edit."""
+    playlist, error = _playlist_details(playlist_id)
+    if error:
+        return None, error
+    count = playlist.get('trackCount')
+    tracks = playlist.get('trackIds', playlist.get('tracks'))
+    if type(count) is not int or count < 0 or not isinstance(tracks, list) or len(tracks) != count:
+        return None, {"error": "NetEase did not return a complete playlist track list"}
+    ids = [_positive_int(track.get('id')) if isinstance(track, dict) else None for track in tracks]
+    if None in ids:
+        return None, {"error": "NetEase returned an invalid playlist track ID"}
+    return ids, None
+
+def _owned_playlist(playlist_id):
+    playlist, error = _playlist_details(playlist_id)
+    if error:
+        return None, error
+    owner_id = _positive_int(playlist.get('userId'))
+    creator_id = _positive_int(_object(playlist.get('creator')).get('userId'))
+    uid = _positive_int(get_uid())
+    owners = {owner for owner in (owner_id, creator_id) if owner is not None}
+    if uid is None or owners != {uid}:
+        return None, {"error": "Could not verify that this playlist belongs to the active NetEase account"}
+    return playlist, None
+
+_PLAYLIST_LOCKS = tuple(threading.Lock() for _ in range(64))
+
+def _playlist_lock(playlist_id):
+    return _PLAYLIST_LOCKS[playlist_id % len(_PLAYLIST_LOCKS)]
+
+def _write_playlist_tracks(playlist_id, ids, operation, *, previous_ids=None, expected_generation=None):
+    """Serialize submissions for the same playlist and reject a stale track list."""
+    payload = {'pid': str(playlist_id), 'trackIds': json.dumps(ids), 'op': operation, 'imme': 'true'}
+    with _playlist_lock(playlist_id), _pinned_netease_cookie() as generation:
+        if previous_ids is not None:
+            if generation != expected_generation:
+                return {"error": "NetEase credentials changed before the edit. Read the playlist again."}
+            latest_ids, error = _playlist_snapshot(playlist_id)
+            if error:
+                return error
+            if latest_ids != previous_ids:
+                return {"error": "Playlist tracks changed before the edit. Read the playlist again."}
+            if generation is not None and _cookie_state()[2] != generation:
+                return {"error": "NetEase credentials changed before the edit. Read the playlist again."}
+        return write_call('/playlist/manipulate/tracks', payload)
+
+def _fetch_song_details(ids, *, strict=False, timeout=None):
+    options = {"timeout": timeout} if timeout is not None else {}
+    result = netease_request('/api/v3/song/detail', data={'c': json.dumps([{"id": song_id} for song_id in ids])},
+                             **options)
+    if result.get('code') != 200:
+        return None, {"error": "Failed to get song details", "detail": result}
+    raw_songs = result.get('songs')
+    songs = _record_list(raw_songs, id_key='id')
+    if songs is None or (strict and len(songs) != len(raw_songs)):
+        return None, {"error": "Invalid song details returned by NetEase"}
+    return songs, None
+
+def _song_details(ids, *, strict=False):
+    """Fetch songs in order. For writes, abort on any failed or malformed batch."""
+    by_id = {}
+    for start in range(0, len(ids), 500):
+        songs, error = _fetch_song_details(ids[start:start + 500], strict=strict)
+        if error:
+            if strict:
+                return None
+            break
+        by_id.update((_positive_int(song['id']), song) for song in songs)
+    return [by_id[i] for i in ids if i in by_id]
+
+def get_playlist_songs(params):
+    """Get the songs in a playlist (up to `limit`, default 1000)."""
+    raw_pid = params.get('playlist_id')
+    if raw_pid in (None, ''):
+        return {"error": "playlist_id required"}
+    pid = _positive_int(raw_pid)
+    if pid is None:
+        return {"error": "playlist_id must be a positive integer"}
+    limit = _bounded_int(params.get('limit'), 1000, 1, 5000)
+    playlist, error = _playlist_details(pid)
+    if error:
+        return error
+    track_ids = _record_list(playlist.get('trackIds'), id_key='id')
+    tracks = _record_list(playlist.get('tracks'), id_key='id')
+    if track_ids is None and tracks is None:
+        return {"error": "Invalid playlist tracks returned by NetEase"}
+    ids = [_positive_int(track['id']) for track in (track_ids if track_ids is not None else tracks)]
+    by_id = {_positive_int(track['id']): track for track in tracks or []}
+    missing = [song_id for song_id in ids[:limit] if song_id not in by_id]
+    by_id.update((_positive_int(song['id']), song) for song in _song_details(missing))
+    output = []
+    for song_id in ids[:limit]:
+        track = by_id.get(song_id)
+        if track is not None:
+            artists = _artist_names(track.get('ar'))
+            output.append(f"{len(output) + 1}. {track.get('name') or '?'} - {artists} (ID:{song_id})")
+    count = playlist.get('trackCount')
+    total = max(len(ids), count) if type(count) is int else len(ids)
+    out = {"name": playlist.get('name'), "total": total, "songs": output}
+    if total > len(output):
+        out["note"] = f"Showing {len(output)} of {total} songs"
+    return out
+
+def get_private_radar(params):
+    """Private Radar: NetEase's personalised playlist (fixed playlist id by default)."""
+    limit = _bounded_int(params.get('limit'), 100, 1, 5000)
+    raw_radar_id = params.get('playlist_id')
+    if raw_radar_id in (None, ''):
+        raw_radar_id = PRIVATE_RADAR_ID
+    radar_id = _positive_int(raw_radar_id)
+    if radar_id is None:
+        return {"error": "private radar playlist id must be a positive integer"}
+    out = get_playlist_songs({'playlist_id': str(radar_id), 'limit': limit})
+    if 'error' not in out:
+        out = dict(out, source="private_radar", playlist_id=str(radar_id))
+        out["name"] = out.get("name") or "私人雷达"
+    return out
+
+def create_playlist(params):
+    """Create a new playlist."""
+    raw_name = params.get('name', 'New Playlist')
+    name = raw_name.strip() if isinstance(raw_name, str) else ''
+    if not name:
+        return {"error": "name must be a non-empty string"}
+    raw_privacy = params.get('privacy', 0)
+    if isinstance(raw_privacy, bool):
+        return {"error": "privacy must be 0 (public) or 10 (private)"}
+    try:
+        privacy = 0 if raw_privacy in (None, '') else int(raw_privacy)
+    except (TypeError, ValueError, OverflowError):
+        return {"error": "privacy must be 0 (public) or 10 (private)"}
+    if privacy not in (0, 10):
+        return {"error": "privacy must be 0 (public) or 10 (private)"}
+    raw_desc = params.get('description', '')
+    desc = '' if raw_desc is None else str(raw_desc)
+    with _pinned_netease_cookie():
+        result = write_call('/playlist/create', {'name': name, 'privacy': str(privacy), 'type': 'NORMAL'})
+        if result.get('code') != 200:
+            return {"error": "Failed to create playlist", "detail": result}
+        playlist = result.get('playlist')
+        raw_pid = result.get('id') or (playlist.get('id') if isinstance(playlist, dict) else None)
+        pid = _positive_int(raw_pid)
+        if pid is None:
+            return {"error": "NetEase did not return the new playlist ID. Check your playlists before retrying."}
+        desc_status = ""
+        if desc:
+            with _playlist_lock(pid):
+                desc_result = write_call('/playlist/desc/update', {'id': str(pid), 'desc': desc})
+            if desc_result.get('code') == 200:
+                desc_status = " | Description: set"
+            else:
+                desc_status = f" | Description: failed (code {desc_result.get('code')})"
+    return {"playlist_id": pid, "name": name, "status": f"created{desc_status}"}
+
+def add_to_playlist(params):
+    """Add songs to a playlist."""
+    raw_pid = params.get('playlist_id')
+    song_ids = params.get('song_ids', '')
+    if raw_pid in (None, '') or song_ids in (None, ''):
+        return {"error": "playlist_id and song_ids required"}
+    pid = _positive_int(raw_pid)
+    if pid is None:
+        return {"error": "playlist_id must be a positive integer"}
+    ids = _parse_song_id_list(song_ids)
+    if ids is None:
+        return {"error": "song_ids must be comma-separated positive integers"}
+    result = _write_playlist_tracks(pid, ids, 'add')
+    if result.get('code') != 200:
+        return {"error": "Failed to add songs", "detail": result}
+    return {"status": f"Added {len(ids)} song(s) to playlist {pid}"}
+
+def remove_from_playlist(params):
+    """Remove songs from a playlist."""
+    raw_pid = params.get('playlist_id')
+    song_ids = params.get('song_ids', '')
+    if raw_pid in (None, '') or song_ids in (None, ''):
+        return {"error": "playlist_id and song_ids required"}
+    pid = _positive_int(raw_pid)
+    if pid is None:
+        return {"error": "playlist_id must be a positive integer"}
+    ids = _parse_song_id_list(song_ids)
+    if ids is None:
+        return {"error": "song_ids must be comma-separated positive integers"}
+    result = _write_playlist_tracks(pid, ids, 'del')
+    if result.get('code') != 200:
+        return {"error": "Failed to remove songs", "detail": result}
+    return {"status": f"Removed {len(ids)} song(s) from playlist {pid}"}
+
+def like_song(params):
+    """Like or unlike a song."""
+    raw_song_id = params.get('song_id')
+    raw_like = params.get('like')
+    like = True if raw_like is None else str(raw_like).lower() == 'true'
+    if raw_song_id in (None, ''):
+        return {"error": "song_id required"}
+    song_id = _positive_int(raw_song_id)
+    if song_id is None:
+        return {"error": "song_id must be a positive integer"}
+    csrf = urllib.parse.quote(get_csrf(), safe="")
+    result = netease_request(f'/api/song/like?trackId={song_id}&like={str(like).lower()}&csrf_token={csrf}', method='GET')
+    if not result or result.get('code') != 200:
+        return {"error": "Failed to like/unlike song", "detail": result}
+    action = "Liked" if like else "Unliked"
+    return {"status": f"{action} song {song_id}"}
+
+def update_playlist_description(params):
+    """Update a playlist's description."""
+    pid = _positive_int(params.get('playlist_id'))
+    raw_desc = params.get('description', '')
+    desc = '' if raw_desc is None else str(raw_desc)
+    if not pid:
+        return {"error": "playlist_id must be a positive integer"}
+    with _playlist_lock(pid), _pinned_netease_cookie():
+        result = write_call('/playlist/desc/update', {'id': str(pid), 'desc': desc})
+    if result.get('code') != 200:
+        return {"error": "Failed to update description", "detail": result}
+    return {"status": f"Updated description for playlist {pid}"}
+
+def check_reorder(current_ids, new_ids):
+    """A reorder must contain exactly the playlist's songs, once each; otherwise refuse,
+    because NetEase writes whatever list it gets and would drop or add songs."""
+    new_counts = Counter(new_ids)
+    duplicates = sorted(song_id for song_id, count in new_counts.items() if count > 1)
+    if duplicates:
+        return {"error": "song_ids contains duplicates", "duplicates": duplicates}
+    current_set = set(current_ids)
+    if len(current_set) != len(current_ids):
+        return {"error": "Playlist contains duplicate songs. Run dedupe_playlist first."}
+    missing = [song_id for song_id in current_ids if song_id not in new_counts]
+    extra = [song_id for song_id in new_ids if song_id not in current_set]
+    if missing or extra:
+        return {"error": "song_ids must list every song in the playlist exactly once",
+                "missing": missing[:50], "not_in_playlist": extra[:50],
+                "expected_count": len(current_ids), "given_count": len(new_ids)}
+    return None
+
+def reorder_playlist_tracks(params):
+    """Reorder all tracks in a playlist."""
+    raw_pid = params.get('playlist_id')
+    song_ids = params.get('song_ids', '')
+    if raw_pid in (None, '') or not song_ids:
+        return {"error": "playlist_id and song_ids required"}
+    pid = _positive_int(raw_pid)
+    if pid is None:
+        return {"error": "playlist_id must be a positive integer"}
+    ids = _parse_song_id_list(song_ids)
+    if ids is None:
+        return {"error": "song_ids must be comma-separated positive integers"}
+    generation = _account_cache_generation()
+    current_ids, error = _playlist_snapshot(pid)
+    if error:
+        return error
+    problem = check_reorder(current_ids, ids)
+    if problem:
+        return problem
+    if current_ids == ids:
+        return {"status": "Playlist is already in the requested order."}
+    result = _write_playlist_tracks(pid, ids, 'update', previous_ids=current_ids, expected_generation=generation)
+    if result.get('code') != 200:
+        return {"error": "Failed to reorder", "detail": result}
+    return {"status": f"Reordered {len(ids)} tracks in playlist {pid}"}
+
+def rename_playlist(params):
+    """Rename a playlist."""
+    pid = _positive_int(params.get('playlist_id'))
+    raw_name = params.get('name')
+    name = raw_name.strip() if isinstance(raw_name, str) else ''
+    if pid is None:
+        return {"error": "playlist_id must be a positive integer"}
+    if not name:
+        return {"error": "name must be a non-empty string"}
+    if len(name) > 100:
+        return {"error": "name is longer than 100 characters"}
+    with _playlist_lock(pid), _pinned_netease_cookie():
+        result = write_call('/playlist/update/name', {'id': str(pid), 'name': name})
+    if result.get('code') != 200:
+        return {"error": "Failed to rename playlist", "detail": result}
+    return {"playlist_id": pid, "name": name, "status": "renamed"}
+
+def update_playlist_cover(params):
+    """Upload an image and set it as the cover of a playlist owned by this account."""
+    pid = _positive_int(params.get("playlist_id"))
+    if pid is None:
+        return {"error": "playlist_id must be a positive integer"}
+    encoded, url = params.get("image_base64"), params.get("image_url")
+    if (encoded is None) == (url is None):
+        return {"error": "Provide exactly one of image_base64 or image_url."}
+    with _playlist_lock(pid), _pinned_netease_cookie() as generation:
+        _, error = _owned_playlist(pid)
+        if error:
+            return error
+        try:
+            image, extension, content_type = read_image(_CORE_REF, encoded, url)
+            if generation is not None and _cookie_state()[2] != generation:
+                return {"error": "NetEase credentials changed before uploading the image. Try again."}
+            cover_id = upload_image(_CORE_REF, image, extension, content_type)
+        except CoverError as failure:
+            return {"error": str(failure)}
+        if generation is not None and _cookie_state()[2] != generation:
+            return {"error": "NetEase credentials changed after upload. The playlist cover was not changed.",
+                    "cover_image_id": cover_id}
+        result = write_call('/playlist/cover/update', {"id": str(pid), "coverImgId": str(cover_id)})
+    if result.get("code") != 200:
+        return {"error": "Image uploaded, but NetEase did not confirm the cover update.",
+                "playlist_id": pid, "cover_image_id": cover_id, "detail": result}
+    return {"playlist_id": pid, "cover_image_id": cover_id, "status": "updated"}
+
+def delete_playlist(params):
+    """Preview or delete a playlist owned by the logged-in account."""
+    pid = _positive_int(params.get('playlist_id'))
+    if pid is None:
+        return {"error": "playlist_id must be a positive integer"}
+    confirmed = params.get('confirm', False)
+    if not isinstance(confirmed, bool):
+        return {"error": "confirm must be a boolean"}
+    with _playlist_lock(pid), _pinned_netease_cookie() as generation:
+        playlist, error = _owned_playlist(pid)
+        if error:
+            return error
+        name = playlist.get('name')
+        if not isinstance(name, str) or not name.strip():
+            return {"error": "NetEase did not return the playlist name"}
+        if not confirmed:
+            return {"status": "confirmation_required", "playlist_id": pid, "name": name}
+        if generation is not None and _cookie_state()[2] != generation:
+            return {"error": "NetEase credentials changed before deletion. Preview the playlist again."}
+        result = write_call('/playlist/remove', {'ids': json.dumps([pid])})
+    if result.get('code') != 200:
+        return {"error": "Failed to delete playlist", "detail": result}
+    return {"playlist_id": pid, "status": "deleted"}
+
+def dedupe_playlist(params):
+    """Remove repeated song IDs from a playlist while preserving first occurrences."""
+    pid = _positive_int(params.get('playlist_id'))
+    if pid is None:
+        return {"error": "playlist_id must be a positive integer"}
+    generation = _account_cache_generation()
+    current_ids, error = _playlist_snapshot(pid)
+    if error:
+        return error
+    seen, unique_ids, duplicates = set(), [], []
+    for song_id in current_ids:
+        if song_id in seen:
+            duplicates.append(song_id)
+            continue
+        seen.add(song_id)
+        unique_ids.append(song_id)
+    if not duplicates:
+        return {"playlist_id": pid, "removed": 0, "status": "already deduplicated"}
+    result = _write_playlist_tracks(pid, unique_ids, 'update', previous_ids=current_ids, expected_generation=generation)
+    if result.get('code') != 200:
+        return {"error": "Failed to deduplicate playlist", "detail": result}
+    return {
+        "playlist_id": pid,
+        "removed": len(duplicates),
+        "duplicates": sorted(set(duplicates)),
+        "remaining": len(unique_ids),
+        "status": "deduplicated",
+    }
+
+def move_playlist_tracks(params):
+    """Move selected tracks before/after one anchor, or to the end."""
+    pid = _positive_int(params.get('playlist_id'))
+    if pid is None:
+        return {"error": "playlist_id must be a positive integer"}
+    moving_ids = _parse_song_id_list(params.get('song_ids'))
+    if moving_ids is None:
+        return {"error": "song_ids must be comma-separated positive integers"}
+    if len(set(moving_ids)) != len(moving_ids):
+        return {"error": "song_ids contains duplicates"}
+    raw_before = params.get('before_song_id')
+    raw_after = params.get('after_song_id')
+    before = _positive_int(raw_before) if raw_before not in (None, '') else None
+    after = _positive_int(raw_after) if raw_after not in (None, '') else None
+    if raw_before not in (None, '') and before is None:
+        return {"error": "before_song_id must be a positive integer"}
+    if raw_after not in (None, '') and after is None:
+        return {"error": "after_song_id must be a positive integer"}
+    if before and after:
+        return {"error": "provide only one of before_song_id or after_song_id"}
+    generation = _account_cache_generation()
+    current_ids, error = _playlist_snapshot(pid)
+    if error:
+        return error
+    current_set = set(current_ids)
+    if len(current_set) != len(current_ids):
+        return {"error": "playlist contains duplicate songs; run dedupe_playlist first"}
+    missing = [song_id for song_id in moving_ids if song_id not in current_set]
+    if missing:
+        return {"error": "song_ids must all belong to the playlist", "missing": missing}
+    anchor = before or after
+    if anchor and anchor not in current_set:
+        return {"error": "anchor song must belong to the playlist", "anchor": anchor}
+    moving_set = set(moving_ids)
+    if anchor in moving_set:
+        return {"error": "anchor song cannot also be moved"}
+    remaining = [song_id for song_id in current_ids if song_id not in moving_set]
+    if before:
+        position = remaining.index(before)
+        new_ids = remaining[:position] + moving_ids + remaining[position:]
+        position_label = f"before {before}"
+    elif after:
+        position = remaining.index(after) + 1
+        new_ids = remaining[:position] + moving_ids + remaining[position:]
+        position_label = f"after {after}"
+    else:
+        new_ids = remaining + moving_ids
+        position_label = "at the end"
+    if new_ids == current_ids:
+        return {"playlist_id": pid, "moved": len(moving_ids), "status": "already in that position"}
+    result = _write_playlist_tracks(pid, new_ids, 'update', previous_ids=current_ids, expected_generation=generation)
+    if result.get('code') != 200:
+        return {"error": "Failed to move tracks", "detail": result}
+    return {"playlist_id": pid, "moved": len(moving_ids), "position": position_label, "status": "moved"}
+
+def sort_playlist_tracks(params):
+    """Sort a playlist by title, artist, album or release year."""
+    pid = _positive_int(params.get('playlist_id'))
+    if pid is None:
+        return {"error": "playlist_id must be a positive integer"}
+    sort_by = params.get('by', 'artist')
+    sort_by = sort_by.strip().lower() if isinstance(sort_by, str) else ''
+    if sort_by not in ('title', 'artist', 'album', 'year'):
+        return {"error": "by must be one of: title, artist, album, year"}
+    descending = str(params.get('descending', 'false')).lower() == 'true'
+    generation = _account_cache_generation()
+    current_ids, error = _playlist_snapshot(pid)
+    if error:
+        return error
+    if len(set(current_ids)) != len(current_ids):
+        return {"error": "Playlist contains duplicate songs. Run dedupe_playlist first."}
+    if not current_ids:
+        return {"playlist_id": pid, "songs": 0, "status": "playlist is empty"}
+    details = _song_details(current_ids, strict=True)
+    if details is None:
+        return {"error": "Failed to load song metadata for sorting"}
+    by_id = {_positive_int(song['id']): _song_summary(song) for song in details}
+    if not by_id:
+        return {"error": "Failed to load song metadata for sorting"}
+
+    if sort_by == 'title':
+        key = lambda song_id: str(by_id[song_id]['name']).casefold()
+    elif sort_by == 'artist':
+        key = lambda song_id: by_id[song_id]['artists'].casefold()
+    elif sort_by == 'album':
+        key = lambda song_id: (
+            str(by_id[song_id]['album']).casefold(),
+            _positive_int(by_id[song_id]['track_number']) or 0,
+            str(by_id[song_id]['name']).casefold(),
+        )
+    else:
+        key = lambda song_id: by_id[song_id]['year'] or ''
+
+    known_ids = [song_id for song_id in current_ids if song_id in by_id]
+    missing_ids = [song_id for song_id in current_ids if song_id not in by_id]
+    known_ids.sort(key=key, reverse=descending)
+    new_ids = known_ids + missing_ids
+    if new_ids == current_ids:
+        return {"playlist_id": pid, "status": "already sorted", "by": sort_by,
+                "descending": descending, "missing_details": len(missing_ids)}
+    result = _write_playlist_tracks(pid, new_ids, 'update', previous_ids=current_ids, expected_generation=generation)
+    if result.get('code') != 200:
+        return {"error": "Failed to sort playlist", "detail": result}
+    return {"playlist_id": pid, "status": "sorted", "by": sort_by,
+            "descending": descending, "songs": len(new_ids), "missing_details": len(missing_ids)}
+
+def merge_playlists(params):
+    """Append songs from one or more playlists into a target playlist, without duplicates."""
+    target_id = _positive_int(params.get('target_playlist_id'))
+    if target_id is None:
+        return {"error": "target_playlist_id must be a positive integer"}
+    source_ids = _parse_song_id_list(params.get('source_playlist_ids'))
+    if source_ids is None:
+        return {"error": "source_playlist_ids must be comma-separated positive integers"}
+    if len(source_ids) > 20:
+        return {"error": "at most 20 source playlists can be merged at once"}
+    generation = _account_cache_generation()
+    target_ids, error = _playlist_snapshot(target_id)
+    if error:
+        return error
+    known = set(target_ids)
+    added, skipped = [], 0
+    loaded_sources = []
+    for source_id in source_ids:
+        source_tracks, source_error = _playlist_snapshot(source_id)
+        if source_error:
+            return {"error": f"Failed to read source playlist {source_id}", "detail": source_error}
+        loaded_sources.append(source_id)
+        for song_id in source_tracks:
+            if song_id in known:
+                skipped += 1
+                continue
+            known.add(song_id)
+            added.append(song_id)
+    if not added:
+        return {"target_playlist_id": target_id, "sources": loaded_sources,
+                "added": 0, "skipped_duplicates": skipped, "status": "no new songs"}
+    result = _write_playlist_tracks(target_id, added, 'add',
+                                    previous_ids=target_ids, expected_generation=generation)
+    if result.get('code') != 200:
+        return {"error": "Failed to merge playlists", "detail": result}
+    return {"target_playlist_id": target_id, "sources": loaded_sources,
+            "added": len(added), "skipped_duplicates": skipped,
+            "total": len(target_ids) + len(added), "status": "merged"}
+
+def get_song_lyrics(params):
+    """Get lyrics for a song."""
+    raw_song_id = params.get('song_id')
+    if raw_song_id in (None, ''):
+        return {"error": "song_id required"}
+    song_id = _positive_int(raw_song_id)
+    if song_id is None:
+        return {"error": "song_id must be a positive integer"}
+    result = netease_request(f'/api/song/lyric?id={song_id}&lv=1&tv=1', method='GET')
+    if not result or result.get('code') != 200:
+        return {"error": "Failed to get lyrics", "detail": result}
+    lrc_block = result.get('lrc') if isinstance(result.get('lrc'), dict) else {}
+    tlyric_block = result.get('tlyric') if isinstance(result.get('tlyric'), dict) else {}
+    lrc = lrc_block.get('lyric') or ''
+    tlyric = tlyric_block.get('lyric') or ''
+    return {"lyrics": lrc, "translation": tlyric if tlyric else None, "song_id": song_id}
+
+_LYRIC_CACHE = {}
+_LYRIC_CACHE_LOCK = threading.Lock()
+
+def _timed_lyrics(song_id):
+    generation = _account_cache_generation()
+    now = time.monotonic()
+    with _LYRIC_CACHE_LOCK:
+        cache = _LYRIC_CACHE.get(song_id)
+        if cache and generation is not None and cache[0] == generation and cache[1] > now:
+            return cache[2]
+    result = netease_request('/api/song/lyric/v1', {
+        'id': song_id, 'cp': 'false', 'lv': 0, 'tv': 0, 'rv': 0, 'kv': 0, 'yv': 0, 'ytv': 0, 'yrv': 0,
+    })
+    if _object(result).get('code') == 200:
+        values = [_object(result.get(field)).get("lyric") for field in ("lrc", "tlyric", "yrc", "ytlrc")]
+    else:
+        fallback = get_song_lyrics({"song_id": song_id})
+        if "error" in fallback:
+            return fallback
+        values = [fallback["lyrics"], fallback["translation"], None, None]
+    lines, precision = timed_lines(*values)
+    if _account_cache_generation() != generation:
+        return {"error": "NetEase credentials changed while loading lyrics. Try again."}
+    out = {"song_id": song_id, "timing": precision if lines else None, "lines": lines}
+    if generation is not None:
+        with _LYRIC_CACHE_LOCK:
+            _LYRIC_CACHE[song_id] = (generation, now + 300, out)
+            if len(_LYRIC_CACHE) > 128:
+                _LYRIC_CACHE.pop(next(iter(_LYRIC_CACHE)))
+    return out
+
+def get_timed_lyrics(params):
+    """Read paged timestamped lyrics and translations in the same timeline."""
+    song_id = _positive_int(params.get("song_id"))
+    if song_id is None:
+        return {"error": "song_id must be a positive integer"}
+    offset = _bounded_int(params.get("offset"), 0, 0, 10000)
+    limit = _bounded_int(params.get("limit"), 30, 1, 100)
+    words = params.get("include_words", True)
+    if type(words) is not bool:
+        return {"error": "include_words must be a boolean"}
+    result = _timed_lyrics(song_id)
+    if "error" in result:
+        return result
+    total = len(result["lines"])
+    lines = result["lines"][offset:offset + limit]
+    if not words:
+        lines = [{key: value for key, value in line.items() if key != "words"} for line in lines]
+    return dict(result, lines=lines, offset=offset, total=total,
+                next_offset=offset + limit if offset + limit < total else None)
+
+def get_current_lyrics(params):
+    """Locate the current lyric cue from the selected player's observed playhead."""
+    state = _targeted_player_action(params, "state")
+    if "error" in state:
+        return state
+    track = state.get("track")
+    if not track or state["status"] not in ("paused", "playing"):
+        return {"error": "The selected player is not reporting an active song."}
+    song_id = track.get("song_id")
+    if not song_id:
+        return {"error": "The selected player's song could not be matched to a unique NetEase song ID."}
+    result = _timed_lyrics(song_id)
+    if "error" in result:
+        return result
+    state = _targeted_player_action(params, "state")
+    if "error" in state:
+        return state
+    if _object(state.get("track")).get("song_id") != song_id or state["status"] not in ("paused", "playing"):
+        return {"error": "Playback changed while loading lyrics. Read the current lyrics again."}
+    position = state.get("position_seconds")
+    if type(position) not in (int, float) or not math.isfinite(position):
+        return {"error": "The player has not reported its playhead yet."}
+    position_ms = int(position * 1000)
+    before = _bounded_int(params.get("before"), 1, 0, 5)
+    after = _bounded_int(params.get("after"), 3, 0, 5)
+    current, word, context = lines_at(result["lines"], position_ms, before, after)
+    return {"song_id": song_id, "target": params.get("target", "mcp_host"),
+            "status": state["status"], "position_ms": position_ms,
+            "timing": result["timing"], "current_line": current, "current_word": word, "lines": context}
+
+def search_lyrics(params):
+    """Search the NetEase lyric index by keyword or phrase."""
+    raw_query = params.get("query")
+    if not isinstance(raw_query, str) or not raw_query.strip() or len(raw_query) > 100:
+        return {"error": "query must be a non-empty lyric phrase of up to 100 characters"}
+    query = raw_query.strip()
+    limit = _bounded_int(params.get("limit"), 10, 1, 30)
+    offset = _bounded_int(params.get("offset"), 0, 0, 1000)
+    songs, total, error = _search_results(query, limit, 1006, "songs", "songCount", offset=offset)
+    if error:
+        return error
+    matches = []
+    for song in songs:
+        text = _object(song.get("lyrics")).get("txt")
+        snippet = text.strip()[:200] if isinstance(text, str) and text.strip() else None
+        matches.append(dict(_song_summary(song), matched_lyric=snippet))
+    return {"query": query, "offset": offset, "total": total, "songs": matches,
+            "more": offset + len(matches) < total and bool(matches)}
+
+def find_lyrics_by_theme(params):
+    """Rank tracks returned for a theme and the caller's related lyric keywords."""
+    raw_theme = params.get("theme")
+    keywords = params.get("keywords", [])
+    raw_seed = params.get("seed_song_id")
+    seed = _positive_int(raw_seed)
+    if not isinstance(raw_theme, str) or not raw_theme.strip() or len(raw_theme) > 100:
+        return {"error": "theme must be a non-empty string of up to 100 characters"}
+    if (not isinstance(keywords, list) or len(keywords) > 4 or
+            any(not isinstance(keyword, str) or not keyword.strip() or len(keyword) > 100 for keyword in keywords)):
+        return {"error": "keywords must be an array of up to four lyric phrases, each at most 100 characters"}
+    if raw_seed is not None and seed is None:
+        return {"error": "seed_song_id must be a positive integer"}
+    limit = _bounded_int(params.get("limit"), 10, 1, 25)
+    theme = raw_theme.strip()
+    queries = list(dict.fromkeys([theme, *(word.strip() for word in keywords)]))
+    by_id, unavailable = {}, []
+    for query in queries:
+        result = search_lyrics({"query": query, "limit": limit})
+        if "error" in result:
+            unavailable.append(query)
+            continue
+        for rank, song in enumerate(result["songs"]):
+            song_id = _positive_int(song["id"])
+            if song_id == seed:
+                continue
+            match = by_id.setdefault(song_id, dict(song, id=song_id, matches=[], score=0))
+            if any(entry["query"] == query for entry in match["matches"]):
+                continue
+            match["matches"].append({"query": query, "lyric": song["matched_lyric"]})
+            match["score"] += 1 / (rank + 1)
+    if len(unavailable) == len(queries):
+        return {"error": "Lyric search is unavailable.", "unavailable_queries": unavailable}
+    songs = sorted(by_id.values(), key=lambda item: (-len(item["matches"]), -item["score"], item["id"]))
+    for song in songs:
+        song.pop("score")
+    return {"theme": theme, "songs": songs[:limit], "unavailable_queries": unavailable}
+
+def get_song_url(params):
+    """Resolve a playable CDN URL, signed stream proxy URL, and player page URL."""
+    raw_song_id = params.get('song_id')
+    if raw_song_id in (None, ''):
+        return {"error": "song_id required"}
+    song_id = _positive_song_id(raw_song_id)
+    if song_id is None:
+        return {"error": "song_id must be a positive integer"}
+    level = str(params.get('level', 'standard'))
+    if level not in AUDIO_LEVELS:
+        return {"error": f"level must be one of: {', '.join(AUDIO_LEVELS)}"}
+    title = str(params.get('title', ''))[:200]
+    artist = str(params.get('artist', ''))[:200]
+    out = {"song_id": song_id}
+    out.update(playback_payload(song_id, level, title, artist))
+    if out.get('error'):
+        out["link"] = f"https://music.163.com/#/song?id={out['song_id']}"
+    return out
+
+def get_song_details(params):
+    """Get detailed info for one or more songs (max 50)."""
+    song_ids = params.get('song_ids', '')
+    if not song_ids:
+        return {"error": "song_ids required (comma-separated)"}
+    raw_ids = [s.strip() for s in str(song_ids).split(',') if s.strip()][:50]
+    ids = [_positive_int(i) for i in raw_ids]
+    if not ids or any(i is None for i in ids):
+        return {"error": "song_ids must be comma-separated positive integers"}
+    songs, error = _fetch_song_details(ids)
+    if error:
+        return error
+    output = []
+    for s in songs:
+        artists = _artist_names(s.get('ar'))
+        track = playback_track(s)
+        duration_ms = _bounded_int(s.get('dt'), 0, 0, 2 ** 63 - 1)
+        duration_str = f"{duration_ms // 60000}:{(duration_ms % 60000) // 1000:02d}"
+        year = _year_from_millis(s.get('publishTime')) or '?'
+        output.append({"id": s.get('id'), "name": s.get('name') or '?', "artists": artists,
+                       "album": track.get("album", "?"), "album_id": track.get("album_id"),
+                       "cover_url": track.get("cover_url"), "duration": duration_str, "year": year})
+    return {"songs": output}
+
+def get_artist_hot_songs(params):
+    """Get an artist's top/hot songs."""
+    raw_artist_id = params.get('artist_id')
+    if raw_artist_id in (None, ''):
+        return {"error": "artist_id required"}
+    artist_id = _positive_int(raw_artist_id)
+    if artist_id is None:
+        return {"error": "artist_id must be a positive integer"}
+    result = netease_request(f'/api/artist/top/song?id={artist_id}&limit=20', method='GET')
+    if not result or result.get('code') != 200:
+        # Fallback to older API
+        result = netease_request(f'/api/v1/artist/{artist_id}', method='GET')
+        if not result or result.get('code') != 200:
+            return {"error": "Failed to get artist songs", "detail": result}
+        raw_songs = result.get('hotSongs')
+    else:
+        raw_songs = result.get('songs')
+    songs = _record_list(raw_songs, id_key='id')
+    if songs is None:
+        return {"error": "Invalid artist songs returned by NetEase"}
+    output = []
+    for s in songs[:20]:
+        artists = _artist_names(s.get('ar') or s.get('artists'))
+        output.append(f"{len(output) + 1}. {s.get('name') or '?'} - {artists} (ID:{s.get('id')})")
+    first_artists = (songs[0].get('ar') or songs[0].get('artists') or [{}]) if songs else [{}]
+    if not isinstance(first_artists, list):
+        first_artists = [{}]
+    artist_name = (first_artists[0].get('name') if first_artists and isinstance(first_artists[0], dict) else None) or '?'
+    return {"artist": artist_name, "hot_songs": output}
+
+def _year_from_millis(value):
+    """Return a four-digit year for an epoch-millisecond timestamp, or None."""
+    try:
+        timestamp = float(value)
+        if timestamp == 0 or isinstance(value, bool):
+            return None
+        return time.strftime('%Y', time.gmtime(timestamp / 1000))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+def _artist_summary(artist):
+    """Normalize the artist shapes returned by search/detail/similar endpoints."""
+    if not isinstance(artist, dict):
+        return {}
+    aliases = artist.get('alias') or artist.get('aliases') or []
+    if not isinstance(aliases, list):
+        aliases = [aliases]
+    return {
+        "id": artist.get('id'),
+        "name": artist.get('name') or '?',
+        "aliases": [str(alias) for alias in aliases if alias],
+        "album_count": artist.get('albumSize'),
+        "song_count": artist.get('musicSize'),
+        "avatar_url": artist.get('picUrl') or artist.get('img1v1Url'),
+    }
+
+def _artist_relation_artists(value):
+    if isinstance(value, list):
+        return [artist for artist in value if isinstance(artist, dict)]
+    if isinstance(value, dict):
+        return [value]
+    return []
+
+def _artist_block(result):
+    """Extract the artist object from either the modern or legacy detail response."""
+    if not isinstance(result, dict):
+        return {}
+    data = result.get('data')
+    if isinstance(data, dict) and isinstance(data.get('artist'), dict):
+        return data['artist']
+    if isinstance(result.get('artist'), dict):
+        return result['artist']
+    return {}
+
+def _album_block(result):
+    """Extract the album object from either album response shape."""
+    if not isinstance(result, dict):
+        return {}
+    data = result.get('data')
+    if isinstance(data, dict) and isinstance(data.get('album'), dict):
+        return data['album']
+    if isinstance(result.get('album'), dict):
+        return result['album']
+    return {}
+
+def _album_summary(album):
+    if not isinstance(album, dict):
+        return {}
+    artists = _artist_relation_artists(album.get('artists'))
+    if not artists:
+        artists = _artist_relation_artists(album.get('artist'))
+    return {
+        "id": album.get('id'),
+        "name": album.get('name') or '?',
+        "artists": _artist_names(artists) or '?',
+        "track_count": album.get('size'),
+        "publish_year": _year_from_millis(album.get('publishTime')),
+        "company": album.get('company'),
+        "cover_url": album.get('picUrl'),
+    }
+
+def _song_summary(song, fallback_album=None):
+    if not isinstance(song, dict):
+        return {}
+    album = song.get('al') or song.get('album') or fallback_album or {}
+    if not isinstance(album, dict):
+        album = {}
+    duration_ms = song.get('dt') or song.get('duration') or 0
+    try:
+        duration_ms = int(duration_ms)
+    except (TypeError, ValueError, OverflowError):
+        duration_ms = 0
+    return {
+        "id": song.get('id'),
+        "name": song.get('name') or '?',
+        "artists": _artist_names(song.get('ar') or song.get('artists')) or '?',
+        "album": album.get('name') or '?',
+        "duration": f"{duration_ms // 60000}:{(duration_ms % 60000) // 1000:02d}" if duration_ms > 0 else None,
+        "year": _year_from_millis(song.get('publishTime') or album.get('publishTime')),
+        "track_number": song.get('no'),
+    }
+
+def search_artist(params):
+    """Search NetEase artists by keyword."""
+    raw_query = params.get('query')
+    query = raw_query.strip() if isinstance(raw_query, str) else ''
+    if not query:
+        return {"error": "query required"}
+    limit = _bounded_int(params.get('limit'), 5, 1, 20)
+    artists, total, error = _search_results(query, limit, 100, 'artists', 'artistCount')
+    if error:
+        return error
+    return {
+        "total": total,
+        "artists": [_artist_summary(artist) for artist in artists],
+    }
+
+def get_artist_details(params):
+    """Get a NetEase artist profile."""
+    raw_artist_id = params.get('artist_id')
+    if raw_artist_id in (None, ''):
+        return {"error": "artist_id required"}
+    artist_id = _positive_int(raw_artist_id)
+    if artist_id is None:
+        return {"error": "artist_id must be a positive integer"}
+    attempts = (
+        lambda: netease_request(f'/api/artist/head/info/get?id={artist_id}', method='GET'),
+        lambda: netease_weapi('/artist/head/info/get', {'id': str(artist_id)}),
+        lambda: netease_request(f'/api/v1/artist/{artist_id}', method='GET'),
+    )
+    for attempt in attempts:
+        result = attempt()
+        artist = _artist_block(result)
+        if _object(result).get('code') == 200 and artist:
+            return dict(_artist_summary(artist),
+                        description=artist.get('briefDesc') or artist.get('description'),
+                        followed=artist.get('followed'))
+    return {"error": "Failed to get artist details", "detail": result}
+
+def get_artist_albums(params):
+    """List an artist's albums with paging."""
+    raw_artist_id = params.get('artist_id')
+    if raw_artist_id in (None, ''):
+        return {"error": "artist_id required"}
+    artist_id = _positive_int(raw_artist_id)
+    if artist_id is None:
+        return {"error": "artist_id must be a positive integer"}
+    offset = _bounded_int(params.get('offset'), 0, 0, 10000)
+    limit = _bounded_int(params.get('limit'), 30, 1, 100)
+    result = netease_request(
+        f'/api/artist/albums/{artist_id}?limit={limit}&offset={offset}', method='GET')
+    if not result or result.get('code') != 200:
+        result = netease_weapi(f'/artist/albums/{artist_id}', {'limit': limit, 'offset': offset})
+    if not result or result.get('code') != 200:
+        return {"error": "Failed to get artist albums", "detail": result}
+    data = _object(result.get('data'))
+    albums = None
+    for raw_albums in (result.get('hotAlbums'), result.get('albums'), data.get('hotAlbums'), data.get('albums')):
+        albums = _record_list(raw_albums, id_key='id')
+        if albums is not None:
+            break
+    if albums is None:
+        return {"error": "Invalid artist albums returned by NetEase"}
+    return {
+        "artist_id": artist_id,
+        "offset": offset,
+        "limit": limit,
+        "more": bool(result.get('more', data.get('more', False))),
+        "albums": [_album_summary(album) for album in albums[:limit]],
+    }
+
+def _album_tracks(result):
+    songs = _record_list(result.get('songs'), id_key='id')
+    if songs is None:
+        songs = _record_list(_object(result.get('data')).get('songs'), id_key='id')
+    return songs
+
+def _get_album_response(album_id, *, require_songs=False):
+    attempts = (
+        lambda: netease_request(f'/api/v1/album/{album_id}', method='GET'),
+        lambda: netease_request(f'/api/album/{album_id}', method='GET'),
+        lambda: netease_weapi(f'/v1/album/{album_id}', {'id': str(album_id)}),
+    )
+    for attempt in attempts:
+        result = attempt()
+        if _object(result).get('code') != 200 or not _album_block(result):
+            continue
+        if not require_songs or _album_tracks(result) is not None:
+            break
+    return _object(result)
+
+def get_album_details(params):
+    """Get album metadata."""
+    raw_album_id = params.get('album_id')
+    if raw_album_id in (None, ''):
+        return {"error": "album_id required"}
+    album_id = _positive_int(raw_album_id)
+    if album_id is None:
+        return {"error": "album_id must be a positive integer"}
+    result = _get_album_response(album_id)
+    album = _album_block(result)
+    if result.get('code') != 200 or not album:
+        return {"error": "Failed to get album details", "detail": result}
+    data = _album_summary(album)
+    data.update({
+        "description": album.get('description'),
+        "publish_date": _fmt_time(album.get('publishTime')),
+    })
+    data["album_id"] = album_id
+    return data
+
+def get_album_songs(params):
+    """List songs on an album."""
+    raw_album_id = params.get('album_id')
+    if raw_album_id in (None, ''):
+        return {"error": "album_id required"}
+    album_id = _positive_int(raw_album_id)
+    if album_id is None:
+        return {"error": "album_id must be a positive integer"}
+    limit = _bounded_int(params.get('limit'), 100, 1, 500)
+    result = _get_album_response(album_id, require_songs=True)
+    album = _album_block(result)
+    songs = _album_tracks(result)
+    if result.get('code') != 200 or not album or songs is None:
+        return {"error": "Failed to get album songs", "detail": result}
+    out = {
+        "album_id": album_id,
+        "album": album.get('name') or '?',
+        "total": len(songs),
+        "songs": [_song_summary(song, album) for song in songs[:limit]],
+    }
+    if len(songs) > limit:
+        out["note"] = f"Showing {limit} of {len(songs)} songs"
+    return out
+
+def get_artist_similar(params):
+    """Get artists similar to a given artist."""
+    raw_artist_id = params.get('artist_id')
+    if raw_artist_id in (None, ''):
+        return {"error": "artist_id required"}
+    artist_id = _positive_int(raw_artist_id)
+    if artist_id is None:
+        return {"error": "artist_id must be a positive integer"}
+    result = netease_request(f'/api/discovery/simiArtist?artistid={artist_id}', method='GET')
+    if not result or result.get('code') != 200:
+        result = netease_weapi('/discovery/simiArtist', {'artistid': str(artist_id)})
+    if not result or result.get('code') != 200:
+        message = ("Similar artists require an active NetEase login." if _object(result).get('code') == 301
+                   else "Failed to get similar artists")
+        return {"error": message, "detail": result}
+    artists = _record_list(result.get('artists'), id_key='id')
+    if artists is None:
+        artists = _record_list(_object(result.get('data')).get('artists'), id_key='id')
+    if artists is None:
+        return {"error": "Invalid similar artists returned by NetEase"}
+    return {
+        "artist_id": artist_id,
+        "similar": [_artist_summary(artist) for artist in artists],
+    }
+
+def get_personal_fm(params):
+    """Get personal FM recommendations."""
+    result = read_call('/v1/radio/get', {}, legacy_get='/api/v1/radio/get')
+    if result.get('code') != 200:
+        return {"error": "Failed to get personal FM", "detail": result}
+    songs = _record_list(result.get('data'), id_key='id')
+    if songs is None:
+        return {"error": "Invalid personal FM response from NetEase"}
+    output, seen = [], set()
+    for s in songs:
+        song_id = _positive_int(s['id'])
+        if song_id in seen:
+            continue
+        seen.add(song_id)
+        artists = _artist_names(s.get('artists') or s.get('ar'))
+        album = _object(s.get('album') or s.get('al')).get('name') or '?'
+        output.append(f"{len(output) + 1}. {s.get('name') or '?'} - {artists} | Album: {album} (ID:{song_id})")
+    return {"personal_fm": output}
+
+def _liked_songs_result(uid):
+    return netease_request(f'/api/song/like/get?{urllib.parse.urlencode({"uid": uid})}', method='GET')
+
+def _liked_ids(result):
+    if _object(result).get('code') != 200 or not isinstance(result.get('ids'), list):
+        return None
+    ids = [song_id for value in result['ids'] if (song_id := _positive_int(value)) is not None]
+    return ids if ids or not result['ids'] else None
+
+def get_liked_songs(params):
+    """Get the red-heart (liked) songs, optionally with track details."""
+    uid = get_uid()
+    if not uid:
+        return {"error": "Cannot determine user ID"}
+    result = _liked_songs_result(uid)
+    if not result or result.get('code') != 200:
+        return {"error": "Failed to get liked songs", "detail": result}
+    ids = _liked_ids(result)
+    if ids is None:
+        return {"error": "Invalid liked-song IDs returned by NetEase"}
+    offset = _bounded_int(params.get('offset'), 0, 0, 10 ** 6)
+    limit = _bounded_int(params.get('limit'), 100, 1, 500)
+    details = str(params.get('details', 'true')).lower() != 'false'
+    page = ids[offset:offset + limit]
+    out = {
+        "count": len(ids),
+        "offset": offset,
+        "limit": limit,
+        "song_ids": page,
+    }
+    if details and page:
+        songs = _song_details(page)
+        by_id = {_positive_int(song['id']): song for song in songs}
+        lines = []
+        for i, song_id in enumerate(page, offset + 1):
+            s = by_id.get(song_id)
+            if not s:
+                lines.append(f"{i}. (details unavailable, ID:{song_id})")
+                continue
+            artists = _artist_names(s.get('ar'))
+            album = _object(s.get('al')).get('name') or '?'
+            lines.append(f"{i}. {s.get('name') or '?'} - {artists} | Album: {album} (ID:{song_id})")
+        out["songs"] = lines
+    if offset + len(page) < len(ids):
+        out["note"] = f"Showing {offset + 1}-{offset + len(page)} of {len(ids)} liked songs"
+    return out
+
+def account_status(params):
+    """Is the cookie still logged in, and as whom."""
+    jar = _parse_cookie(current_cookie())
+    out = {"has_MUSIC_U": 'MUSIC_U' in jar, "has_csrf": bool(get_csrf())}
+    result = netease_weapi('/nuser/account/get', {})
+    if result.get('code') != 200:
+        return dict(out, logged_in=False, error="Account check failed", detail=_with_hint(result))
+    account, profile = _object(result.get('account')), _object(result.get('profile'))
+    if not account.get('id') or not profile:
+        return dict(out, logged_in=False,
+                    hint="Not logged in or session expired: refresh MUSIC_U / __csrf in NETEASE_COOKIE")
+    return dict(out, logged_in=True, uid=account.get('id'), nickname=profile.get('nickname'),
+                vip_type=account.get('vipType'))
+
+def _fmt_comment(c):
+    user = _object(c.get('user')).get('nickname', '?')
+    return {"user": user, "content": c.get('content', ''), "likes": c.get('likedCount', 0),
+            "time": _fmt_time(c.get('time'))}
+
+def get_song_comments(params):
+    """Hot (or latest) comments of a song."""
+    raw_song_id = params.get('song_id')
+    if raw_song_id in (None, ''):
+        return {"error": "song_id required"}
+    song_id = _positive_int(raw_song_id)
+    if song_id is None:
+        return {"error": "song_id must be a positive integer"}
+    limit = _bounded_int(params.get('limit'), 10, 1, 50)
+    hot = str(params.get('hot', 'true')).lower() != 'false'
+    kind = 'hotcomments' if hot else 'comments'
+    result = netease_request(f'/api/v1/resource/{kind}/R_SO_4_{song_id}?limit={limit}&offset=0', method='GET')
+    if result.get('code') != 200:
+        return {"error": "Failed to get comments", "detail": _with_hint(result)}
+    comments = _record_list(result.get('hotComments') if hot else result.get('comments'))
+    if comments is None:
+        return {"error": "Invalid song comments returned by NetEase"}
+    return {"song_id": song_id, "total": result.get('total'),
+            "comments": [_fmt_comment(c) for c in comments[:limit]]}
+
+def _similar_songs(song_id):
+    result = netease_request(f'/api/v1/discovery/simiSong?songid={song_id}&limit=10&offset=0', method='GET')
+    if _object(result).get('code') != 200:
+        return None, {"error": "Failed to get similar songs", "detail": _with_hint(result)}
+    songs = _record_list(result.get('songs'), id_key='id')
+    if songs is None:
+        return None, {"error": "Invalid similar songs returned by NetEase"}
+    return songs[:10], None
+
+def get_similar_songs(params):
+    """Songs NetEase considers similar to the given one."""
+    raw_song_id = params.get('song_id')
+    if raw_song_id in (None, ''):
+        return {"error": "song_id required"}
+    song_id = _positive_int(raw_song_id)
+    if song_id is None:
+        return {"error": "song_id must be a positive integer"}
+    songs, error = _similar_songs(song_id)
+    if error:
+        return error
+    output = []
+    for i, s in enumerate(songs, 1):
+        artists = _artist_names(s.get('artists') or s.get('ar'))
+        output.append(f"{i}. {s.get('name') or '?'} - {artists} (ID:{s.get('id')})")
+    return {"similar": output}
+
+def _rank_play_records(records):
+    """Return (artist counts, songs by id, play counts) from play-history records."""
+    artists = Counter()
+    songs_by_id, play_counts = {}, {}
+    for record in records:
+        song = record['song']
+        song_id = _positive_int(song['id'])
+        songs_by_id.setdefault(song_id, song)
+        plays = _bounded_int(record.get('playCount'), 0, 0, 10 ** 9)
+        if plays:
+            play_counts[song_id] = max(play_counts.get(song_id, 0), plays)
+            for name in _song_artist_names(song):
+                artists[name] += plays
+    return artists, songs_by_id, play_counts
+
+def _song_artist_names(song):
+    artists = _artist_relation_artists(song.get('ar') or song.get('artists'))
+    return [name.strip() for artist in artists
+            if isinstance(name := artist.get('name'), str) and name.strip()]
+
+_DISCOVERY_GENRES = ("爵士", "古典", "电子", "民谣", "摇滚", "说唱", "R&B/Soul", "蓝调", "拉丁", "世界音乐")
+_RECOMMENDATION_SCORES = {"daily": (2.3, 1.5), "similar": (2.4, 2.7),
+                          "category": (1.8, 2.1), "related_album": (1.8, 2.6)}
+
+def _category_songs(genre):
+    """Read a small set of tracks attributed to NetEase's playlist category."""
+    query = urllib.parse.urlencode({"cat": genre, "order": "hot", "limit": 3, "offset": 0})
+    result = read_call('/playlist/list', {"cat": genre, "order": "hot", "limit": 3, "offset": 0, "total": True},
+                       legacy_get=f'/api/playlist/list?{query}')
+    playlists = _record_list(_object(result).get("playlists"), id_key="id")
+    if _object(result).get("code") != 200 or playlists is None:
+        return None
+    output = []
+    observed = not playlists
+    for playlist in playlists[:3]:
+        detail, error = _playlist_details(_positive_int(playlist["id"]))
+        if error:
+            continue
+        tracks = _record_list(detail.get("tracks"), id_key="id")
+        if tracks is not None:
+            observed = True
+            output.extend((song, playlist.get("name")) for song in tracks[:20])
+    return output if observed else None
+
+def _related_album_songs(seed):
+    """Use a less-collected album among a related artist's sampled releases."""
+    artists = _artist_relation_artists(seed.get("ar") or seed.get("artists"))
+    anchor = next((_positive_int(artist["id"]) for artist in artists
+                   if _positive_int(artist.get("id")) is not None), None)
+    if anchor is None:
+        return []
+    related = get_artist_similar({"artist_id": anchor}).get("similar", [])
+    artist = next((row for row in related if _positive_int(row.get("id")) not in (None, anchor)), None)
+    if artist is None:
+        return []
+    albums = get_artist_albums({"artist_id": artist["id"], "limit": 5}).get("albums", [])
+    eligible = [album for album in albums[1:] if _positive_int(album.get("id")) is not None]
+    if not eligible:
+        return []
+    collection_counts = []
+    for album in eligible[:3]:
+        album_id = _positive_int(album["id"])
+        popularity = netease_request(f'/api/album/detail/dynamic?id={album_id}', method="GET")
+        count = _object(popularity).get("subCount")
+        if _object(popularity).get("code") == 200 and type(count) is int and count >= 0:
+            collection_counts.append((count, album))
+    album = min(collection_counts, key=lambda item: item[0])[1] if collection_counts else eligible[-1]
+    songs = _album_tracks(_get_album_response(_positive_int(album["id"]), require_songs=True)) or []
+    reason = f"来自相似歌手 {artist['name']} 的专辑《{album['name']}》。"
+    if len(collection_counts) > 1:
+        reason += "这张专辑在本次取样中收藏数最低。"
+    return [(song, reason) for song in songs[:6]]
+
+def recommend_music(params, *, similar_only=False, exclude_ids=()):
+    """Build an explainable recommendation list from listening history and similar songs."""
+    limit = _bounded_int(params.get('limit'), 10, 1, 30)
+    include_heard = str(params.get('include_heard', 'false')).lower() == 'true'
+    mode = params.get("mode", "balanced")
+    if mode not in ("balanced", "explore"):
+        return {"error": "mode must be balanced or explore"}
+    genre = params.get("genre")
+    if genre is not None and (not isinstance(genre, str) or not genre.strip() or len(genre) > 40):
+        return {"error": "genre must be a non-empty NetEase playlist category (max 40 characters)"}
+    genre = genre.strip() if genre else None
+    raw_seed = params.get('seed_song_id')
+    explicit_seed = None
+    if raw_seed not in (None, ''):
+        explicit_seed = _positive_int(raw_seed)
+        if explicit_seed is None:
+            return {"error": "seed_song_id must be a positive integer"}
+
+    generation = _account_cache_generation()
+    uid = get_uid()
+    if not uid and explicit_seed is None and genre is None:
+        return {"error": "Cannot determine user ID (MUSIC_U missing or expired?)"}
+    has_account_context = bool(uid or _parse_cookie(current_cookie()).get('MUSIC_U'))
+
+    weekly_records = all_time_records = liked_ids = None
+    if uid:
+        weekly_records = _play_records(netease_weapi('/v1/play/record', {'uid': uid, 'type': 1}), False)
+        all_time_records = _play_records(netease_weapi('/v1/play/record', {'uid': uid, 'type': 0}), True)
+        liked_ids = _liked_ids(_liked_songs_result(uid))
+    recent_records = _recent_records(_recent_plays(100)) if has_account_context else None
+    history_sources = {
+        "weekly": weekly_records is not None,
+        "all_time": all_time_records is not None,
+        "liked": liked_ids is not None,
+        "recent": recent_records is not None,
+    }
+    local_ids, local_limited = [], False
+    if has_account_context and os.path.isfile(MUSIC_STATE.path):
+        owner = _verified_playback_uid()
+        if owner is not None:
+            try:
+                local_ids, local_limited = MUSIC_STATE.heard_song_ids(owner)
+            except (OSError, sqlite3.Error):
+                pass
+    has_history = any(history_sources.values()) or bool(local_ids)
+    warnings = [
+        label for source, label in (
+            ("weekly", "Weekly play history is unavailable"),
+            ("all_time", "All-time play history is unavailable"),
+            ("liked", "Liked-song history is unavailable"),
+            ("recent", "Recent-play history is unavailable"),
+        ) if not history_sources[source]
+    ]
+
+    weekly_artists, weekly_songs, weekly_counts = _rank_play_records(weekly_records or [])
+    all_artists, all_songs, all_counts = _rank_play_records(all_time_records or [])
+    artist_names = {}
+    for name, _ in weekly_artists.most_common(5) + all_artists.most_common(10):
+        artist_names.setdefault(name.casefold(), name)
+    top_artists = list(artist_names.values())[:5]
+    top_artist_keys = {name.casefold() for name in top_artists}
+
+    known_ids = set(weekly_songs) | set(all_songs) | set(liked_ids or [])
+    known_ids.update(_positive_int(song['id']) for _, song in (recent_records or [])[:100])
+    known_ids.update(local_ids)
+
+    candidates = {}
+    filtered_heard_ids = set()
+    filtered_excluded = set()
+    excluded = set(exclude_ids)
+    source_count = 0
+
+    def add_candidate(song, source, reason):
+        song_id = _positive_int(song['id'])
+        if song_id == explicit_seed:
+            return
+        if song_id in excluded:
+            filtered_excluded.add(song_id)
+            return
+        if song_id in known_ids and not include_heard:
+            filtered_heard_ids.add(song_id)
+            return
+        familiar_artist = next((name for name in _song_artist_names(song)
+                                if name.casefold() in top_artist_keys), None)
+        familiar_score, new_score = _RECOMMENDATION_SCORES[source]
+        score = familiar_score if familiar_artist else new_score
+        existing = candidates.get(song_id)
+        if existing is None:
+            existing = dict(_song_summary(song), id=song_id, sources=[], reasons=[], score=score)
+            candidates[song_id] = existing
+        if source not in existing["sources"]:
+            existing["sources"].append(source)
+        if reason not in existing["reasons"]:
+            existing["reasons"].append(reason)
+        if familiar_artist:
+            evidence = f"歌手 {familiar_artist} 出现在你的常听排行中。"
+            if evidence not in existing["reasons"]:
+                existing["reasons"].append(evidence)
+        existing["score"] = max(existing["score"], score)
+
+    daily_songs = None
+    if has_account_context and genre is None and not similar_only:
+        daily_songs = _daily_songs(netease_request('/api/v3/discovery/recommend/songs', method='GET'))
+    if daily_songs is not None and genre is None:
+        source_count += 1
+        for song in daily_songs:
+            add_candidate(song, "daily", "来自网易云今日私人推荐。")
+    elif genre is None and not similar_only:
+        warnings.append("Daily recommendations are unavailable")
+
+    seed_sources = {explicit_seed: "requested"} if explicit_seed is not None else {
+        song_id: "plays" for song_id, _ in Counter(weekly_counts or all_counts).most_common(3)
+    }
+    if explicit_seed is None:
+        for song_id in (liked_ids or [])[:2]:
+            seed_sources.setdefault(song_id, "liked")
+    missing_seeds = [song_id for song_id in seed_sources if song_id not in weekly_songs and song_id not in all_songs]
+    fetched = {_positive_int(song["id"]): song for song in _song_details(missing_seeds)}
+    seed_records = {}
+    seed_songs = []
+    profile_songs = []
+    for seed_id, source in seed_sources.items():
+        seed = weekly_songs.get(seed_id) or all_songs.get(seed_id) or fetched.get(seed_id, {})
+        seed_records[seed_id] = seed
+        summary = dict(_song_summary(seed), id=seed_id)
+        profile_songs.append(summary)
+        seed_songs.append({"id": seed_id, "name": summary['name'], "artists": summary['artists'], "source": source})
+        if genre is not None:
+            continue
+        seed_label = f"《{summary['name']}》"
+        if summary['name'] == '?':
+            warnings.append(f"Title for seed song {seed_id} is unavailable")
+            seed_label = f"ID {seed_id}"
+        origin = {"requested": "指定歌曲", "liked": "红心歌曲", "plays": "播放排行中的歌曲"}[source]
+        songs, error = _similar_songs(seed_id)
+        if error:
+            warnings.append(f"Similar songs for seed {seed_id} are unavailable")
+            continue
+        source_count += 1
+        for song in songs:
+            add_candidate(song, "similar", f"网易云将这首歌列为{origin} {seed_label} 的相似歌曲。")
+
+    metadata = MUSIC_METADATA.get_many(_CORE_REF, seed_sources)
+    profile = preference_profile(profile_songs, metadata)
+    exploration_genre = genre
+    if mode == "explore" and genre is None:
+        styles = (*profile["styles"], *profile["tags"])
+        exploration_genre = next((item for item in _DISCOVERY_GENRES
+                                  if not any(item.casefold() in style.casefold() for style in styles)), None)
+    if exploration_genre:
+        category = _category_songs(exploration_genre)
+        if category is None:
+            warnings.append(f"Playlist category {exploration_genre} is unavailable")
+        else:
+            source_count += 1
+            for song, name in category:
+                evidence = f"来自网易云「{exploration_genre}」分类歌单"
+                add_candidate(song, "category", f"{evidence}《{name}》。" if name else f"{evidence}。")
+    if mode == "explore" and genre is None and seed_records:
+        related_songs = _related_album_songs(next(iter(seed_records.values())))
+        if related_songs:
+            source_count += 1
+        for song, reason in related_songs:
+            add_candidate(song, "related_album", reason)
+
+    if _account_cache_generation() != generation:
+        return {"error": "NetEase credentials changed during recommendation. Try again."}
+    if not source_count:
+        return {"error": "Failed to build recommendations", "history_sources": history_sources, "warnings": warnings}
+    ranked = sorted(candidates.values(), key=lambda item: (-item["score"], item["id"]))
+    if mode == "explore" and genre is None:
+        discovery = [item for item in ranked if {"category", "related_album"}.intersection(item["sources"])]
+        featured = discovery[:max(1, limit // 3)]
+        featured_ids = {item["id"] for item in featured}
+        ranked = featured + [item for item in ranked if item["id"] not in featured_ids]
+    recommendations = []
+    for item in ranked[:limit]:
+        item = dict(item)
+        if item['id'] in known_ids:
+            item.update(history_status="matched", heard_before=True)
+            item["reasons"].append("已在播放或红心记录中找到，本次按 include_heard 保留。")
+        elif has_history:
+            item.update(history_status="not_found", heard_before=False)
+            item["reasons"].append("在已查询的播放或红心记录中未找到。")
+        else:
+            item.update(history_status="unavailable", heard_before=None)
+            item["reasons"].append("播放和红心记录当前不可用。")
+        item["reason"] = " ".join(item.pop("reasons"))
+        recommendations.append(item)
+    out = {
+        "recommendations": recommendations,
+        "song_ids": [item["id"] for item in recommendations],
+        "top_artists": top_artists,
+        "seeds": seed_songs,
+        "history_sources": history_sources,
+        "host_history": {"known_songs": len(local_ids), "query_limit_reached": local_limited},
+        "include_heard": include_heard,
+        "profile": profile,
+        "mode": mode,
+        "discovery_category": exploration_genre,
+        "filtered": {"already_heard": len(filtered_heard_ids),
+                     "already_in_target": len(filtered_excluded),
+                     "already_heard_ids": sorted(filtered_heard_ids)},
+    }
+    if warnings:
+        out["warnings"] = warnings
+    if not recommendations:
+        out["note"] = "No candidates remain after filtering." if filtered_heard_ids else "No candidates were returned."
+    return out
+
+def save_recommendations(params, *, expected_generation=None, before_write=None):
+    """Save a selected set of song IDs to an owned playlist, private by default."""
+    song_ids = _id_array(params.get("song_ids"))
+    if not song_ids:
+        return {"error": "song_ids must be an array of 1 to 100 positive song IDs"}
+    ids = list(dict.fromkeys(song_ids))
+    target = params.get("playlist_id")
+    name = params.get("name")
+    if target is not None:
+        if name is not None or (pid := _positive_int(target)) is None:
+            return {"error": "Provide a positive playlist_id or a new playlist name."}
+    elif not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
+        return {"error": "A new playlist name of 1 to 100 characters is required."}
+    with _pinned_netease_cookie() as generation:
+        generation = expected_generation if expected_generation is not None else generation
+        if generation is not None and _cookie_state()[2] != generation:
+            return {"error": "NetEase credentials changed before saving songs."}
+        if target is None:
+            created = create_playlist({"name": name, "privacy": 10})
+            if "error" in created:
+                return created
+            pid = created["playlist_id"]
+        with _playlist_lock(pid):
+            if generation is not None and _cookie_state()[2] != generation:
+                return {"error": "NetEase credentials changed before adding songs.", "playlist_id": pid}
+            _, error = _owned_playlist(pid)
+            if error:
+                return dict(error, playlist_id=pid)
+            previous, error = _playlist_snapshot(pid)
+            if error:
+                return dict(error, playlist_id=pid)
+            existing = set(previous)
+            missing = [song_id for song_id in ids if song_id not in existing]
+            if missing:
+                if generation is not None and _cookie_state()[2] != generation:
+                    return {"error": "NetEase credentials changed before adding songs.", "playlist_id": pid}
+                if before_write is not None and not before_write():
+                    return {"error": "The music schedule is no longer authorized to write.", "playlist_id": pid}
+                result = write_call('/playlist/manipulate/tracks', {
+                    'pid': str(pid), 'trackIds': json.dumps(missing), 'op': 'add', 'imme': 'true',
+                })
+                if result.get("code") != 200:
+                    return {"error": "NetEase did not confirm adding the songs.", "playlist_id": pid, "detail": result}
+    return {"playlist_id": pid, "status": "saved", "added": len(missing),
+            "already_present": len(ids) - len(missing), "song_ids": ids}
+
+def _private_text(raw):
+    """A private message's `msg` is JSON; pull out readable text and any song/invite."""
+    try:
+        body = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    except ValueError:
+        return raw
+    if not isinstance(body, dict):
+        return str(body)
+    text = body.get('msg') or ''
+    song = body.get('song') or {}
+    if song.get('name'):
+        text = (text + ' ' if text else '') + f"[song: {song['name']} (ID:{song.get('id')})]"
+    if not text and 'listenTogether' in json.dumps(body, ensure_ascii=False):
+        text = '[Listen Together invitation]'
+    return text or body.get('title') or '[non-text message]'
+
+def get_private_messages(params):
+    """Recent private-message conversations, or the history with one user."""
+    user_id = params.get('user_id')
+    limit = _bounded_int(params.get('limit'), 20, 1, 100)
+    if user_id not in (None, ''):
+        user_id = _positive_int(user_id)
+        if user_id is None:
+            return {"error": "user_id must be a positive integer"}
+    if not user_id:
+        result = netease_weapi('/msg/private/users', {'offset': 0, 'limit': limit, 'total': 'true'})
+        if result.get('code') != 200:
+            return {"error": "Failed to get conversations", "detail": _with_hint(result)}
+        out = []
+        for m in result.get('msgs') or []:
+            peer = m.get('fromUser') or {}
+            out.append({"user_id": peer.get('userId'), "nickname": peer.get('nickname'),
+                        "last": _private_text(m.get('lastMsg')), "time": _fmt_time(m.get('lastMsgTime')),
+                        "unread": m.get('newMsgCount', 0)})
+        return {"conversations": out}
+    result = netease_weapi('/msg/private/history', {'userId': str(user_id), 'limit': limit, 'time': 0, 'total': 'true'})
+    if result.get('code') != 200:
+        return {"error": "Failed to get messages", "detail": _with_hint(result)}
+    out = []
+    for m in sorted(result.get('msgs') or [], key=lambda m: m.get('time') or 0):
+        sender = (m.get('fromUser') or {})
+        out.append({"from": sender.get('nickname') or sender.get('userId'), "text": _private_text(m.get('msg')),
+                    "time": _fmt_time(m.get('time'))})
+    return {"user_id": user_id, "messages": out}
+
+def send_private_message(params):
+    """Send a text private message to one user."""
+    raw_user_id = params.get('user_id')
+    raw_text = params.get('text')
+    text = raw_text.strip() if isinstance(raw_text, str) else ''
+    if raw_user_id in (None, '') or not text:
+        return {"error": "user_id and text required"}
+    user_id = _positive_int(raw_user_id)
+    if user_id is None:
+        return {"error": "user_id must be a positive integer"}
+    if len(text) > 500:
+        return {"error": "text is longer than 500 characters"}
+    result = netease_eapi('/api/msg/private/send', {'type': 'text', 'msg': text, 'userIds': f'[{int(user_id)}]'})
+    if result.get('code') != 200:
+        return {"error": "Failed to send message", "detail": _with_hint(result)}
+    return {"status": f"Sent to {user_id}"}
+
+def search_users(params):
+    """Search public NetEase user profiles."""
+    query = params.get("query")
+    if not isinstance(query, str) or not query.strip() or len(query) > 100:
+        return {"error": "query must be a non-empty user name of up to 100 characters"}
+    limit = _bounded_int(params.get("limit"), 10, 1, 30)
+    offset = _bounded_int(params.get("offset"), 0, 0, 10000)
+    rows, total, error = _search_results(query.strip(), limit, 1002, "userprofiles", "userprofileCount",
+                                         offset=offset, id_key="userId")
+    if error:
+        return error
+    users = [{"user_id": _positive_int(row["userId"]), "nickname": row.get("nickname"),
+              "avatar_url": row.get("avatarUrl"), "signature": row.get("signature")} for row in rows]
+    return {"users": users, "total": total, "offset": offset, "more": bool(users) and offset + len(users) < total}
+
+def _public_playlist(row):
+    creator = _object(row.get("creator"))
+    return {"playlist_id": _positive_int(row["id"]), "name": row.get("name") or "?",
+            "description": row.get("description"), "cover_url": row.get("coverImgUrl"),
+            "track_count": row.get("trackCount"),
+            "creator_id": _positive_int(creator.get("userId") or row.get("userId")),
+            "creator": creator.get("nickname")}
+
+def search_playlists(params):
+    """Search NetEase's public playlist index."""
+    query = params.get("query")
+    if not isinstance(query, str) or not query.strip() or len(query) > 100:
+        return {"error": "query must be a non-empty playlist query of up to 100 characters"}
+    limit = _bounded_int(params.get("limit"), 10, 1, 30)
+    offset = _bounded_int(params.get("offset"), 0, 0, 10000)
+    rows, total, error = _search_results(query.strip(), limit, 1000, "playlists", "playlistCount", offset=offset)
+    if error:
+        return error
+    playlists = [_public_playlist(row) for row in rows if row.get("privacy") in (None, 0, "0")]
+    return {"playlists": playlists, "total": total, "offset": offset, "more": bool(rows) and offset + len(rows) < total}
+
+def get_user_public_playlists(params):
+    """List playlists shared publicly by a NetEase user."""
+    uid = _positive_int(params.get("user_id"))
+    if uid is None:
+        return {"error": "user_id must be a positive integer"}
+    limit = _bounded_int(params.get("limit"), 30, 1, 100)
+    offset = _bounded_int(params.get("offset"), 0, 0, 10000)
+    query = urllib.parse.urlencode({"uid": uid, "limit": limit, "offset": offset})
+    with using_cookie(""):
+        result = netease_request(f'/api/user/playlist?{query}', method='GET')
+    rows = _record_list(_object(result).get("playlist"), id_key="id")
+    if _object(result).get("code") != 200 or rows is None:
+        return {"error": "Could not read this user's public playlists."}
+    return {"user_id": uid, "offset": offset, "more": bool(result.get("more")),
+            "playlists": [_public_playlist(row) for row in rows[:limit] if row.get("privacy") in (None, 0, "0")]}
+
+def follow_user(params):
+    """Follow or unfollow a NetEase user."""
+    uid, follow = _positive_int(params.get("user_id")), params.get("follow", True)
+    if uid is None or type(follow) is not bool:
+        return {"error": "Provide a positive user_id and an optional follow boolean."}
+    action = "follow" if follow else "delfollow"
+    result = write_call(f"/user/{action}/{uid}", {})
+    if result.get("code") != 200:
+        return {"error": "Could not update the user follow status.", "detail": result}
+    return {"user_id": uid, "following": follow}
+
+def follow_artist(params):
+    """Follow or unfollow a NetEase artist."""
+    artist_id, follow = _positive_int(params.get("artist_id")), params.get("follow", True)
+    if artist_id is None or type(follow) is not bool:
+        return {"error": "Provide a positive artist_id and an optional follow boolean."}
+    path = "/artist/sub" if follow else "/artist/unsub"
+    result = write_call(path, {"artistId": str(artist_id), "artistIds": json.dumps([artist_id])})
+    if result.get("code") != 200:
+        return {"error": "Could not update the artist follow status.", "detail": result}
+    return {"artist_id": artist_id, "following": follow}
+
+def subscribe_playlist(params):
+    """Collect or uncollect a NetEase playlist."""
+    pid, subscribe = _positive_int(params.get("playlist_id")), params.get("subscribe", True)
+    if pid is None or type(subscribe) is not bool:
+        return {"error": "Provide a positive playlist_id and an optional subscribe boolean."}
+    path = "/playlist/subscribe" if subscribe else "/playlist/unsubscribe"
+    result = write_call(path, {"id": str(pid)})
+    if result.get("code") != 200:
+        return {"error": "Could not update the playlist collection status.", "detail": result}
+    return {"playlist_id": pid, "subscribed": subscribe}
+
+_SOCIAL_RESOURCES = {"song": "R_SO_4_", "playlist": "A_PL_0_"}
+
+def _social_submission_error(result, label):
+    if _write_outcome_unknown(_netease_result(result)):
+        return {"error": f"{label} outcome unknown. Check NetEase before retrying."}
+    return {"error": f"NetEase rejected the {label.lower()}.", "detail": {"code": result.get("code")}}
+
+def share_music(params):
+    """Share a track or playlist with one named NetEase user via private message."""
+    kind, rid = params.get("resource_type"), _positive_int(params.get("resource_id"))
+    uid, message = _positive_int(params.get("user_id")), params.get("text", "")
+    if kind not in ("song", "playlist") or rid is None or uid is None:
+        return {"error": "Provide resource_type (song or playlist), a positive resource_id and a positive user_id."}
+    if not isinstance(message, str) or len(message) > 500:
+        return {"error": "text must be a string of up to 500 characters"}
+    result = netease_eapi("/api/msg/private/send", {
+        "type": kind, "id": str(rid), "msg": message.strip(), "userIds": json.dumps([uid]),
+    })
+    if result.get("code") != 200:
+        return _social_submission_error(result, "Share")
+    return {"status": "shared", "resource_type": kind, "resource_id": rid, "user_id": uid}
+
+def post_comment(params):
+    """Publish a comment on a track or playlist."""
+    kind, rid = params.get("resource_type"), _positive_int(params.get("resource_id"))
+    raw_text = params.get("text")
+    if kind not in ("song", "playlist") or rid is None:
+        return {"error": "Provide resource_type (song or playlist) and a positive resource_id."}
+    if not isinstance(raw_text, str) or not raw_text.strip() or len(raw_text.strip()) > 500:
+        return {"error": "text must be a non-empty comment of up to 500 characters"}
+    result = netease_eapi("/api/resource/comments/add", {
+        "threadId": f"{_SOCIAL_RESOURCES[kind]}{rid}", "content": raw_text.strip(),
+    })
+    if result.get("code") != 200:
+        return _social_submission_error(result, "Comment")
+    comment = _object(result.get("comment")) or _object(_object(result.get("data")).get("comment"))
+    return {"status": "posted", "resource_type": kind, "resource_id": rid,
+            "comment_id": _positive_int(comment.get("commentId") or result.get("commentId"))}
+
+_WORKFLOW_FIELDS = {
+    "discover": {"limit", "mode", "genre", "seed_song_id", "seed_query", "include_heard"},
+    "organize_likes": {"limit", "group_by"},
+    "listening_report": {"period", "date", "source", "top"},
+}
+_WORKFLOW_LIMITS = {"discover": 30, "organize_likes": 50}
+
+def _workflow_options(workflow, options):
+    if workflow not in WORKFLOWS:
+        return {"error": "workflow must be discover, organize_likes or listening_report"}
+    if not isinstance(options, dict) or set(options) - _WORKFLOW_FIELDS[workflow]:
+        return {"error": f"Invalid options for {workflow}."}
+    for key, maximum in (("limit", _WORKFLOW_LIMITS.get(workflow, 30)), ("top", 30)):
+        if key in options and (type(options[key]) is not int or not 1 <= options[key] <= maximum):
+            return {"error": f"{key} must be an integer from 1 to {maximum}."}
+    if workflow == "organize_likes" and options.get("group_by", "style") not in ("style", "artist", "decade"):
+        return {"error": "group_by must be style, artist or decade."}
+    if workflow == "listening_report":
+        period, source = options.get("period", "month"), options.get("source", "both")
+        if period not in ("month", "year") or source not in ("both", "netease_recent", "mcp_host"):
+            return {"error": "Invalid listening report period or source."}
+        try:
+            period_bounds(period, options.get("date"), TZ_OFFSET_HOURS)
+        except (ValueError, OSError) as error:
+            return {"error": str(error)}
+    if workflow == "discover":
+        if options.get("mode", "balanced") not in ("balanced", "explore"):
+            return {"error": "mode must be balanced or explore."}
+        for key, maximum in (("genre", 40), ("seed_query", 200)):
+            if key in options and (not isinstance(options[key], str) or
+                                   not 0 < len(options[key].strip()) <= maximum):
+                return {"error": f"{key} must be a non-empty string of up to {maximum} characters."}
+        if "seed_song_id" in options and _positive_int(options["seed_song_id"]) is None:
+            return {"error": "seed_song_id must be a positive integer."}
+        if len({"seed_song_id", "seed_query", "genre"}.intersection(options)) > 1:
+            return {"error": "Choose one of seed_song_id, seed_query or genre."}
+        if "include_heard" in options and type(options["include_heard"]) is not bool:
+            return {"error": "include_heard must be a boolean."}
+    return None
+
+def _organize_likes(options):
+    uid = get_uid()
+    if not uid:
+        return {"error": "An active NetEase account is required to organize liked songs."}
+    ids = _liked_ids(_liked_songs_result(uid))
+    if ids is None:
+        return {"error": "Could not read liked songs."}
+    ids = list(dict.fromkeys(ids))[:options.get("limit", 20)]
+    details = {_positive_int(song["id"]): song for song in _song_details(ids)}
+    group_by = options.get("group_by", "style")
+    metadata = MUSIC_METADATA.get_many(_CORE_REF, ids[:12]) if group_by == "style" else {}
+    groups = {}
+    for song_id in ids:
+        song = details.get(song_id, {})
+        summary = dict(_song_summary(song), id=song_id)
+        if group_by == "style":
+            labels = metadata.get(song_id, {}).get("styles", [])
+        elif group_by == "artist":
+            labels = _song_artist_names(song)
+        else:
+            year = summary.get("year")
+            labels = [f"{int(year) // 10 * 10}s"] if year else []
+        name = labels[0] if labels else "未分类"
+        group = groups.setdefault(name, {"name": name, "song_ids": [], "songs": []})
+        group["song_ids"].append(song_id)
+        group["songs"].append(summary)
+    result = {"group_by": group_by, "input_count": len(ids),
+              "groups": list(groups.values()), "order": "NetEase liked-song list order"}
+    if group_by == "style":
+        result["style_lookup_limit"] = 12
+    return result
+
+def _run_music_workflow(workflow, options, *, exclude_ids=()):
+    if workflow == "listening_report":
+        return get_listening_report(options)
+    if workflow == "organize_likes":
+        return _organize_likes(options)
+    options = dict(options)
+    query = options.pop("seed_query", None)
+    if query:
+        songs, _, error = _search_results(query.strip(), 1, 1, "songs", "songCount")
+        if error or not songs:
+            return error or {"error": "No song matched seed_query."}
+        options["seed_song_id"] = _positive_int(songs[0]["id"])
+    similar_only = bool(options.get("seed_song_id") and options.get("mode", "balanced") != "explore")
+    return recommend_music(options, similar_only=similar_only, exclude_ids=exclude_ids)
+
+def run_music_workflow(params):
+    """Run a discovery, liked-song organization, or listening-report workflow."""
+    workflow, options = params.get("workflow"), params.get("options", {})
+    error = _workflow_options(workflow, options)
+    if error:
+        return error
+    with _pinned_netease_cookie() as generation:
+        result = _run_music_workflow(workflow, options)
+    if generation is not None and _cookie_state()[2] != generation:
+        return {"error": "NetEase credentials changed during the workflow. Try again."}
+    return result
+
+def _workflow_song_ids(workflow, result, group=None):
+    if workflow == "discover":
+        return result.get("song_ids") or []
+    if group is None:
+        return [song_id for item in result["groups"] for song_id in item["song_ids"]]
+    return next((item["song_ids"] for item in result["groups"] if item["name"] == group), [])
+
+def build_music_playlist(params):
+    """Run a music workflow and save the selected output in one MCP call."""
+    workflow, options = params.get("workflow"), params.get("options", {})
+    if workflow not in ("discover", "organize_likes"):
+        return {"error": "Building a playlist requires discover or organize_likes."}
+    error = _workflow_options(workflow, options)
+    if error:
+        return error
+    group = params.get("group")
+    if group is not None and (workflow != "organize_likes" or not isinstance(group, str) or not group.strip()):
+        return {"error": "group must be the name of one organize_likes group."}
+    raw_playlist_id, name = params.get("playlist_id"), params.get("name")
+    playlist_id = _positive_int(raw_playlist_id)
+    if raw_playlist_id is not None:
+        if playlist_id is None or name is not None:
+            return {"error": "Provide a positive playlist_id or a new playlist name."}
+    elif not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
+        return {"error": "A new playlist name of 1 to 100 characters is required."}
+    with _pinned_netease_cookie() as generation:
+        existing = ()
+        if workflow == "discover" and playlist_id is not None:
+            existing, error = _playlist_snapshot(playlist_id)
+            if error:
+                return error
+        result = _run_music_workflow(workflow, options, exclude_ids=existing)
+        if "error" in result:
+            return result
+        ids = _workflow_song_ids(workflow, result, group)
+        if not ids:
+            return {"error": "No songs were returned for the requested playlist."}
+        saved = save_recommendations({"song_ids": ids, "playlist_id": playlist_id, "name": name},
+                                     expected_generation=generation)
+    return dict(saved, workflow=workflow)
+
+_VERIFIED_ACCOUNT_LOCK = threading.Lock()
+_VERIFIED_ACCOUNT = {}
+
+def _verified_account_identity():
+    """Identify the current Cookie account without trusting a configured UID override."""
+    cookie, csrf, generation = _cookie_state()
+    if not _parse_cookie(cookie).get("MUSIC_U"):
+        return None
+    now = time.monotonic()
+    with _VERIFIED_ACCOUNT_LOCK:
+        cached = _VERIFIED_ACCOUNT.get("identity")
+        if cached and cached[0] == generation and cached[1] > now:
+            uid = cached[2]
+        else:
+            with using_cookie(cookie, csrf):
+                uid = _positive_int(_lookup_uid())
+            _VERIFIED_ACCOUNT["identity"] = (generation, now + (300 if uid else 30), uid)
+    if uid is None or _cookie_state()[2] != generation:
+        return None
+    return uid, generation
+
+def _verified_playback_uid():
+    if _account_cache_generation() is None:
+        return _positive_int(get_uid())
+    identity = _verified_account_identity()
+    return identity[0] if identity else None
+
+def _scheduled_workflow(scheduler, row, identity):
+    workflow, options = row["workflow"], json.loads(row["options"])
+    if READ_ONLY or not AUTOMATION_ENABLED or scheduler.closed.is_set():
+        return {"error": "Music automation has been disabled."}
+    if workflow == "listening_report" and not options.get("date"):
+        period = options.get("period", "month")
+        previous, _, _ = period_bounds(period, None, TZ_OFFSET_HOURS)
+        options["date"] = previous.strftime("%Y-%m" if period == "month" else "%Y")
+    with _pinned_netease_cookie() as generation:
+        if generation != identity[1]:
+            return {"error": "The active NetEase account changed before the scheduled run."}
+        existing = ()
+        if workflow == "discover" and row["playlist_id"] is not None:
+            existing, error = _playlist_snapshot(int(row["playlist_id"]))
+            if error:
+                return {"error": error["error"]}
+        result = _run_music_workflow(workflow, options, exclude_ids=existing)
+        result = {key: value for key, value in result.items() if key != "detail"}
+        if _cookie_state()[2] != generation:
+            return {"error": "The active NetEase account changed during the scheduled run."}
+        if "error" in result or row["playlist_id"] is None:
+            return result
+        ids = _workflow_song_ids(workflow, result)
+        if not ids:
+            return dict(result, playlist={"status": "empty", "playlist_id": int(row["playlist_id"])})
+
+        def may_write():
+            return (not READ_ONLY and AUTOMATION_ENABLED and not scheduler.closed.is_set()
+                    and scheduler.can_write(row["id"], row["run_id"]))
+
+        saved = save_recommendations({"song_ids": ids, "playlist_id": int(row["playlist_id"])},
+                                     expected_generation=generation, before_write=may_write)
+    saved.pop("detail", None)
+    return dict(result, playlist=saved, **({"error": saved["error"]} if "error" in saved else {}))
+
+def _schedule_tool(method, *args):
+    if not AUTOMATION_ENABLED or MUSIC_SCHEDULER is None:
+        return {"error": "Music automation is disabled. Set MCP_AUTOMATION_ENABLED on the MCP server."}
+    identity = _verified_account_identity()
+    if identity is None:
+        return {"error": "Could not verify the active NetEase account for music schedules."}
+    try:
+        return method(identity, *args)
+    except (OSError, sqlite3.Error) as error:
+        logger.warning("Could not access music schedules (%s)", type(error).__name__)
+        return {"error": "Music schedule storage is unavailable."}
+
+def _create_music_schedule(identity, workflow, options, playlist_id, cadence, anchor, next_run):
+    with _pinned_netease_cookie() as generation:
+        if generation != identity[1]:
+            return {"error": "The active NetEase account changed. Try again."}
+        if playlist_id is not None:
+            _, error = _owned_playlist(playlist_id)
+            if error:
+                return error
+        if _cookie_state()[2] != generation:
+            return {"error": "The active NetEase account changed. Try again."}
+        return MUSIC_SCHEDULER.create(identity[0], workflow, options, playlist_id, cadence, anchor, next_run)
+
+def create_music_schedule(params):
+    """Schedule a durable music workflow and optionally append its songs to an owned playlist."""
+    workflow, options = params.get("workflow"), params.get("options", {})
+    error = _workflow_options(workflow, options)
+    if error:
+        return error
+    cadence = params.get("cadence", "weekly")
+    if cadence not in CADENCES:
+        return {"error": "cadence must be daily, weekly or monthly."}
+    raw_playlist = params.get("playlist_id")
+    playlist_id = _positive_int(raw_playlist)
+    if raw_playlist is not None and (playlist_id is None or workflow == "listening_report"):
+        return {"error": "Only discovery and organization schedules accept a positive playlist_id."}
+    now = datetime.now(timezone.utc)
+    start_at = params.get("start_at")
+    if start_at is None:
+        anchor = now.isoformat()
+        next_run = next_occurrence(anchor, cadence, now.timestamp())
+    else:
+        try:
+            if not isinstance(start_at, str) or len(start_at) > 64:
+                raise ValueError
+            start = datetime.fromisoformat(start_at.replace("Z", "+00:00"))
+            if start.tzinfo is None or not 1970 <= start.year <= 9998:
+                raise ValueError
+            anchor, next_run = start.isoformat(), start.timestamp()
+        except (ValueError, OSError, OverflowError):
+            return {"error": "start_at must be an ISO 8601 date and time with an explicit timezone."}
+    return _schedule_tool(_create_music_schedule, workflow, options, playlist_id, cadence, anchor, next_run)
+
+def _schedule_id(params):
+    value = params.get("schedule_id")
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) else None
+
+def list_music_schedules(params):
+    """List saved schedules for the active NetEase account."""
+    return _schedule_tool(lambda identity: {"schedules": MUSIC_SCHEDULER.list(identity[0])})
+
+def get_music_schedule(params):
+    """Read the latest saved result and next run for a schedule."""
+    schedule_id = _schedule_id(params)
+    if schedule_id is None:
+        return {"error": "A valid schedule_id is required."}
+    return _schedule_tool(lambda identity: MUSIC_SCHEDULER.get(identity[0], schedule_id))
+
+def manage_music_schedule(params):
+    """Pause, resume, run immediately, or remove an owned music schedule."""
+    schedule_id, action = _schedule_id(params), params.get("action")
+    if schedule_id is None or action not in ("pause", "resume", "run", "remove"):
+        return {"error": "Provide a valid schedule_id and action (pause, resume, run or remove)."}
+    if action == "run":
+        result = _schedule_tool(lambda identity: MUSIC_SCHEDULER.run(identity, schedule_id))
+        if result.get("last_status") == "failed":
+            result["error"] = result["last_result"]["error"]
+        return result
+    return _schedule_tool(lambda identity: MUSIC_SCHEDULER.set_enabled(identity[0], schedule_id, action))
+
+def _start_music_automation():
+    """Start the durable worker only on a write-capable, opted-in MCP server."""
+    global MUSIC_SCHEDULER
+    if not AUTOMATION_ENABLED or READ_ONLY:
+        return
+    MUSIC_SCHEDULER = MusicScheduler(MUSIC_STATE, _verified_account_identity, _scheduled_workflow)
+    MUSIC_SCHEDULER.start()
+
+def _start_host_playback(address):
+    """Set up host playback using the MCP listener's actual address and stream proxy."""
+    global HOST_PLAYER
+    if not PLAYER_ENABLED or READ_ONLY:
+        return
+    host, port = address
+    host = "127.0.0.1" if host == "0.0.0.0" else host
+
+    def source_for(song_id, level):
+        resolved = resolve_song_url(song_id, level)
+        if resolved.get("error"):
+            raise PlaybackError(resolved["error"])
+        token = STREAM_SIGNER.sign(song_id, level, ttl=86400)
+        url = f"http://{host}:{port}/stream/{song_id}?token={urllib.parse.quote(token)}"
+        media = {"free_trial": bool(resolved.get("free_trial")),
+                 "resolved_level": resolved.get("level") or level}
+        return url, media
+
+    HOST_PLAYER = HostPlayer(source_for, _account_cache_generation,
+                             executable=PLAYER_MPV, audio_output=PLAYER_AUDIO_OUTPUT,
+                             record=_record_host_play if PLAYER_LOG_HISTORY else None)
+
+def _record_host_play(owner, event_id, song_id, started_at, seconds):
+    try:
+        MUSIC_STATE.record_play(owner, event_id, song_id, started_at, seconds)
+    except (OSError, sqlite3.Error) as error:
+        logger.warning("Could not save host listening history (%s)", type(error).__name__)
+        return False
+    return True
+
+def _player_action(method, *args, **kwargs):
+    if HOST_PLAYER is None:
+        return {"error": "Host playback is disabled. Enable MCP_PLAYER_ENABLED on the audio host."}
+    return getattr(HOST_PLAYER, method)(*args, **kwargs)
+
+_PLAYBACK_TARGETS = ("mcp_host", "macos", "ios")
+_MAC_PLAYER_DISABLED = "Mac app playback is disabled. Set MCP_PLAYER_MAC_ENABLED=true on the Mac."
+
+def _targeted_player_action(params, method, *args, **kwargs):
+    target = params.get("target", "mcp_host")
+    if target not in _PLAYBACK_TARGETS:
+        return {"error": "target must be mcp_host, macos or ios"}
+    if target == "mcp_host":
+        return _player_action(method, *args, **kwargs)
+    if target == "ios":
+        return {"target": target, "error": "MCP cannot control the iPhone app. Use its own playback controls."}
+    if not PLAYER_MAC_ENABLED:
+        return {"target": target, "error": _MAC_PLAYER_DISABLED}
+    try:
+        if method == "state":
+            return MAC_PLAYER.state()
+        if method == "queue_state":
+            offset = _bounded_int(params.get("offset"), 0, 0, 4000)
+            limit = _bounded_int(params.get("limit"), 30, 1, 100)
+            return MAC_PLAYER.queue_state(offset, limit)
+        if method == "pause":
+            return MAC_PLAYER.control("pause" if args[0] else "resume")
+        if method == "step":
+            return MAC_PLAYER.control("next" if args[0] == 1 else "previous")
+        if method == "seek":
+            return MAC_PLAYER.control("seek", args[0])
+        if method == "set_volume":
+            return MAC_PLAYER.control("volume", args[0])
+        if method == "stop":
+            return MAC_PLAYER.control("stop")
+        if method == "set_mode":
+            repeat, shuffle = args
+            if shuffle and repeat not in (None, "off"):
+                return {"target": target, "error": "NetEase Music uses a single playback mode. Choose shuffle or repeat."}
+            mode = "random" if shuffle else {"song": "single", "queue": "cycle"}.get(repeat, "order")
+            return MAC_PLAYER.control("mode", mode)
+        return {"target": target, "error": "MCP can read but cannot edit the NetEase app's local playback queue."}
+    except PlaybackError as exc:
+        return {"target": target, "error": str(exc)}
+
+def _player_tracks(value, level):
+    ids = _id_array(value)
+    return [{"song_id": song_id, "level": level} for song_id in ids] if ids is not None else None
+
+def _resolve_playback_track(params):
+    raw_id = params.get("song_id")
+    query = params.get("query")
+    if raw_id is not None and query is None:
+        song_id = _positive_int(raw_id)
+        if song_id is None:
+            return None, {"error": "song_id must be a positive integer"}
+        return {"song_id": song_id}, None
+    if raw_id is None and isinstance(query, str) and query.strip() and len(query) <= 200:
+        songs, _, error = _search_results(query.strip(), 1, 1, "songs", "songCount")
+        if error or not songs:
+            return None, error or {"error": "No songs found"}
+        match = songs[0]
+        return {"song_id": _positive_int(match["id"]), "title": match.get("name"),
+                "artist": _artist_names(match.get("artists"))}, None
+    return None, {"error": "Provide either song_id or a non-empty query (max 200 characters)."}
+
+def _fill_playback_tracks(tracks):
+    ids = list(dict.fromkeys(track["song_id"] for track in tracks))
+    if not ids:
+        return
+    with using_cookie("", ""):
+        songs, error = _fetch_song_details(ids, timeout=3)
+    if error:
+        return
+    by_id = {_positive_int(song["id"]): playback_track(song) for song in songs}
+    for track in tracks:
+        track.update(by_id.get(track["song_id"], {}))
+
+def get_app_playback_link(params):
+    """Prepare links the user can open on their own device without starting host playback."""
+    track, error = _resolve_playback_track(params)
+    if error:
+        return error
+    _fill_playback_tracks([track])
+    return {"target": "ios", "status": "awaiting_user", "track": track,
+            "requires_user_action": True, "playback_verified": False,
+            **iphone_song_links(track["song_id"]),
+            "note": "Use the plugin card's button when it is available. Otherwise present url unchanged as "
+                    "'Open in NetEase Music'; web_url is a browser-only fallback. If the client blocks the link, "
+                    "the user can copy url into iPhone Notes, long-press it, and choose NetEase Music if offered. "
+                    "A tap is required; MCP has not started or verified playback."}
+
+def play_song(params):
+    """Play through mpv or hand off to an explicitly selected NetEase app."""
+    target = params.get("target", "mcp_host")
+    if target not in _PLAYBACK_TARGETS:
+        return {"error": "target must be mcp_host, macos or ios"}
+    start_paused = params.get("start_paused", False)
+    if type(start_paused) is not bool:
+        return {"error": "start_paused must be a boolean"}
+    if target != "mcp_host":
+        if start_paused:
+            return {"error": "start_paused is only supported by the mcp_host target."}
+        if params.get("queue_song_ids", []) != [] or params.get("level", "standard") != "standard":
+            return {"error": "Queue and quality settings are only supported by the mcp_host target."}
+        if target == "ios":
+            return get_app_playback_link(params)
+        if not PLAYER_MAC_ENABLED:
+            return {"target": target, "error": _MAC_PLAYER_DISABLED}
+        track, error = _resolve_playback_track(params)
+        if error:
+            return error
+        _fill_playback_tracks([track])
+        try:
+            return MAC_PLAYER.play(track)
+        except PlaybackError as exc:
+            return {"error": str(exc), "target": "macos"}
+    if HOST_PLAYER is None:
+        return _player_action("play")
+    generation = _account_cache_generation()
+    level = params.get("level", "standard")
+    if level not in AUDIO_LEVELS:
+        return {"error": f"level must be one of: {', '.join(AUDIO_LEVELS)}"}
+    pending = _player_tracks(params.get("queue_song_ids", []), level)
+    if pending is None:
+        return {"error": "queue_song_ids must be an array of up to 100 positive song IDs"}
+    track, error = _resolve_playback_track(params)
+    if error:
+        return error
+    track["level"] = level
+    tracks = [track, *pending]
+    _fill_playback_tracks(tracks)
+    owner = _verified_playback_uid() if PLAYER_LOG_HISTORY else None
+    return _player_action("play", tracks, owner=owner, expected_generation=generation,
+                          start_paused=start_paused)
+
+def queue_songs(params):
+    """Append tracks to the mpv queue without interrupting playback."""
+    generation = _account_cache_generation()
+    level = params.get("level", "standard")
+    if level not in AUDIO_LEVELS:
+        return {"error": f"level must be one of: {', '.join(AUDIO_LEVELS)}"}
+    tracks = _player_tracks(params.get("song_ids"), level)
+    if not tracks:
+        return {"error": "song_ids must be an array of 1 to 100 positive song IDs"}
+    host_available = params.get("target", "mcp_host") == "mcp_host" and HOST_PLAYER is not None
+    if host_available:
+        _fill_playback_tracks(tracks)
+    owner = _verified_playback_uid() if host_available and PLAYER_LOG_HISTORY else None
+    return _targeted_player_action(params, "enqueue", tracks, owner=owner, expected_generation=generation)
+
+def _player_number(params, name, limit):
+    value = params.get(name)
+    if type(value) not in (int, float) or not 0 <= value <= limit:
+        return None
+    return value
+
+def seek_song(params):
+    """Seek to an absolute position in the current song."""
+    seconds = _player_number(params, "position_seconds", 86400)
+    if seconds is None:
+        return {"error": "position_seconds must be a number between 0 and 86400"}
+    return _targeted_player_action(params, "seek", seconds)
+
+def set_volume(params):
+    """Set the selected player's volume on a 0 to 100 scale."""
+    volume = _player_number(params, "volume", 100)
+    if volume is None:
+        return {"error": "volume must be a number between 0 and 100"}
+    return _targeted_player_action(params, "set_volume", volume)
+
+def set_playback_mode(params):
+    """Update queue shuffle or repeat mode."""
+    repeat, shuffle = params.get("repeat"), params.get("shuffle")
+    if repeat not in (None, "off", "song", "queue"):
+        return {"error": "repeat must be off, song or queue"}
+    if shuffle is not None and type(shuffle) is not bool:
+        return {"error": "shuffle must be a boolean"}
+    if repeat is None and shuffle is None:
+        return {"error": "Provide repeat or shuffle."}
+    return _targeted_player_action(params, "set_mode", repeat, shuffle)
+
+# --- Tool Registry ---
+def _tool_spec(name, description, properties=None, required=(), *, read_only=False):
+    schema = {"type": "object", "properties": properties or {}}
+    if required:
+        schema["required"] = list(required)
+    return {"name": name, "description": description, "inputSchema": schema,
+            "annotations": {"readOnlyHint": read_only}}
+
+_PLAYER_QUALITY = {"type": "string", "enum": list(AUDIO_LEVELS), "default": "standard"}
+_PLAYER_IDS = {"type": "array", "items": {"type": "integer", "minimum": 1}, "maxItems": 100}
+_PLAYER_CONTROL_TARGET = {"type": "string", "enum": ["mcp_host", "macos"], "default": "mcp_host",
+                          "description": "Use the target from the same playback request. macos controls the "
+                                         "NetEase app on the local or paired Mac; mcp_host controls mpv."}
+_PLAYER_CONTROL_INPUT = {"target": _PLAYER_CONTROL_TARGET}
+_PLAYBACK_TRACK_INPUT = {
+    "song_id": {"type": "integer", "minimum": 1},
+    "query": {"type": "string", "maxLength": 200},
+}
+_PAGE_SEARCH = {"query": {"type": "string", "maxLength": 100},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+                "offset": {"type": "integer", "minimum": 0}}
+_SOCIAL_ID = {"type": "integer", "minimum": 1}
+_SOCIAL_ITEM = {"resource_type": {"type": "string", "enum": ["song", "playlist"]},
+                "resource_id": _SOCIAL_ID, "text": {"type": "string", "maxLength": 500}}
+_WORKFLOW_SCHEMA = {
+    "workflow": {"type": "string", "enum": list(WORKFLOWS)},
+    "options": {"type": "object", "description": "discover: limit, mode, genre, seed_song_id or seed_query, "
+                "include_heard. organize_likes: limit, group_by (style, artist, decade). "
+                "listening_report: period, date, source, top.", "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                    "mode": {"type": "string", "enum": ["balanced", "explore"]},
+                    "genre": {"type": "string", "maxLength": 40},
+                    "seed_song_id": _SOCIAL_ID, "seed_query": {"type": "string", "maxLength": 200},
+                    "include_heard": {"type": "boolean"},
+                    "group_by": {"type": "string", "enum": ["style", "artist", "decade"]},
+                    "period": {"type": "string", "enum": ["month", "year"]},
+                    "date": {"type": "string", "maxLength": 7},
+                    "source": {"type": "string", "enum": ["both", "netease_recent", "mcp_host"]},
+                    "top": {"type": "integer", "minimum": 1, "maximum": 30},
+                }, "additionalProperties": False},
+}
+_SCHEDULE_ID_SCHEMA = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+
+TOOLS = [
+    {"name": "search_song", "description": "Search songs by keyword. Returns a list of matching songs with IDs.",
+     "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Search keyword"}, "limit": {"type": "integer", "description": "Max results (1-10, default 5)"}}, "required": ["query"]}},
+    {"name": "search_artist", "description": "Search artists by keyword. Returns artist IDs for album and details exploration.",
+     "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Artist name or keyword"}, "limit": {"type": "integer", "description": "Max results (1-20, default 5)"}}, "required": ["query"]}},
+    {"name": "play_music", "description": "Search and play a song. Returns the top match with playback link.",
+     "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Song name or artist"}}, "required": ["query"]}},
+    _tool_spec("play_song", "Provide one song ID or search query. Default mcp_host plays via mpv and "
+               "replaces its queue. Choose macos only when asked to play in the NetEase app on the "
+               "local or paired Mac. For iPhone, prefer the read-only get_app_playback_link tool "
+               "for the tappable app card. The ios target returns links without the card. Queue, quality and paused loading "
+               "are mpv-only. Use track.cover_url for the official cover; keep the same target for follow-up controls.", {
+                   **_PLAYBACK_TRACK_INPUT, "level": _PLAYER_QUALITY,
+                   "queue_song_ids": _PLAYER_IDS,
+                   "start_paused": {"type": "boolean", "default": False,
+                                    "description": "Load in mpv without starting audio"},
+                   "target": {"type": "string", "enum": list(_PLAYBACK_TARGETS), "default": "mcp_host",
+                              "description": "mcp_host: mpv; macos: official app on the local or paired Mac; "
+                                             "ios: return an app-opening link for the user's iPhone"},
+               }),
+    {
+        **_tool_spec("get_app_playback_link", "Render a NetEase Music song card with a user-tapped iPhone app "
+                     "link in compatible hosts. Provide one song ID or search query. If the card renders, use "
+                     "its button rather than recreating a chat link. In text-only hosts, use url unchanged; "
+                     "web_url is only a browser fallback. Does not start any player.",
+                     _PLAYBACK_TRACK_INPUT, read_only=True),
+        "title": "Open in NetEase Music on iPhone",
+        "annotations": {"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False,
+                        "idempotentHint": True},
+        "outputSchema": HANDOFF_OUTPUT_SCHEMA,
+        "_meta": WIDGET_TOOL_META,
+    },
+    _tool_spec("pause_song", "Pause the selected player. Keep target=macos for NetEase app playback.",
+               _PLAYER_CONTROL_INPUT),
+    _tool_spec("resume_song", "Resume the selected player. Keep target=macos for NetEase app playback.",
+               _PLAYER_CONTROL_INPUT),
+    _tool_spec("next_song", "Play the next song in the selected player and return the track and its cover.",
+               _PLAYER_CONTROL_INPUT),
+    _tool_spec("previous_song", "Play the previous song in the selected player and return the track and its cover.",
+               _PLAYER_CONTROL_INPUT),
+    _tool_spec("stop_song", "Stop mpv or pause and rewind the current song in the NetEase app.",
+               _PLAYER_CONTROL_INPUT),
+    _tool_spec("seek_song", "Seek within the selected player's current song.",
+               {**_PLAYER_CONTROL_INPUT, "position_seconds": {"type": "number", "minimum": 0}}, ("position_seconds",)),
+    _tool_spec("set_volume", "Set the selected player's volume, not the system volume. Mac reports dispatch only.",
+               {**_PLAYER_CONTROL_INPUT, "volume": {"type": "number", "minimum": 0, "maximum": 100}}, ("volume",)),
+    _tool_spec("get_playback_state", "Read the selected player's observed state, song, cover and playhead.",
+               _PLAYER_CONTROL_INPUT, read_only=True),
+    _tool_spec("get_playback_queue", "Read mpv's playback order or the Mac app's queue snapshot in display order. "
+               "offset and limit page the Mac snapshot.", {
+                   **_PLAYER_CONTROL_INPUT, "offset": {"type": "integer", "minimum": 0},
+                   "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+               }, read_only=True),
+    _tool_spec("queue_songs", "Append songs to mpv without interrupting or starting playback. Mac app is read-only "
+               "for queue editing.", {
+                   **_PLAYER_CONTROL_INPUT, "song_ids": dict(_PLAYER_IDS, minItems=1), "level": _PLAYER_QUALITY,
+               }, ("song_ids",)),
+    _tool_spec("set_playback_mode", "Update shuffle and repeat. The Mac app supports one mode at a time and "
+               "reports dispatch only.", {
+        **_PLAYER_CONTROL_INPUT,
+        "shuffle": {"type": "boolean"}, "repeat": {"type": "string", "enum": ["off", "song", "queue"]},
+    }),
+    {"name": "get_play_history", "description": "Get play history rankings (weekly or all-time).",
+     "inputSchema": {"type": "object", "properties": {"all_time": {"type": "boolean", "description": "true=all time, false=this week"}, "limit": {"type": "integer", "description": "Number of records (default 30)"}}}},
+    {"name": "get_recent_plays", "description": "Get actual recent play events with timestamps.",
+     "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Number of events (1-300, default 100)"}}}},
+    {"name": "daily_recommend", "description": "Get today's personalized song recommendations.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "list_my_playlists", "description": "List all playlists of the logged-in user.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "get_playlist_songs", "description": "Get the songs in a playlist, in order (big playlists included).",
+     "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "limit": {"type": "integer", "description": "Max songs (default 1000, max 5000)"}}, "required": ["playlist_id"]}},
+    {"name": "get_private_radar", "description": "Get the songs in your Private Radar (private personalised playlist).",
+     "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Max songs (default 100, max 5000)"}, "playlist_id": {"type": "integer", "description": "Override the radar playlist ID (optional)"}}}},
+    {"name": "create_playlist", "description": "Create a new playlist.",
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "description": "Playlist name"}, "description": {"type": "string", "description": "Playlist description"}, "privacy": {"type": "integer", "description": "0=public, 10=private"}}, "required": ["name"]}},
+    {"name": "add_to_playlist", "description": "Add songs to a playlist.",
+     "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "song_ids": {"type": "string", "description": "Comma-separated song IDs"}}, "required": ["playlist_id", "song_ids"]}},
+    {"name": "remove_from_playlist", "description": "Remove songs from a playlist.",
+     "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "song_ids": {"type": "string", "description": "Comma-separated song IDs"}}, "required": ["playlist_id", "song_ids"]}},
+    {"name": "like_song", "description": "Like or unlike a song.",
+     "inputSchema": {"type": "object", "properties": {"song_id": {"type": "integer", "description": "Song ID"}, "like": {"type": "boolean", "description": "true=like, false=unlike"}}, "required": ["song_id"]}},
+    {"name": "update_playlist_description", "description": "Update a playlist's description.",
+     "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "description": {"type": "string", "description": "New description"}}, "required": ["playlist_id", "description"]}},
+    {"name": "reorder_playlist_tracks", "description": "Reorder all tracks in a playlist. Provide complete list of song IDs in desired order.",
+     "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "song_ids": {"type": "string", "description": "All song IDs in desired order, comma-separated"}}, "required": ["playlist_id", "song_ids"]}},
+    {"name": "rename_playlist", "description": "Rename a playlist owned by the logged-in account.",
+     "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "name": {"type": "string", "description": "New playlist name (max 100 characters)"}}, "required": ["playlist_id", "name"]}},
+    _tool_spec("update_playlist_cover", "Set an owned playlist's cover from base64 JPEG/PNG or a NetEase cover URL. "
+               "Provide one image source (maximum 700 KiB).", {
+                   "playlist_id": {"type": "integer", "minimum": 1},
+                   "image_base64": {"type": "string", "description": "Base64-encoded JPEG or PNG, without a prefix."},
+                   "image_url": {"type": "string", "description": "HTTPS URL on pN.music.126.net, for example from get_album_details."},
+               }, ("playlist_id",)),
+    {"name": "delete_playlist",
+     "description": "Permanently delete a playlist you own. First preview with confirm omitted or false. "
+                    "Show the playlist name and ID to the account owner and use confirm=true only after they confirm deletion.",
+     "annotations": {"destructiveHint": True},
+     "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"},
+                     "confirm": {"type": "boolean", "default": False, "description": "True confirms permanent deletion"}},
+                     "required": ["playlist_id"]}},
+    {"name": "dedupe_playlist", "description": "Remove repeated song IDs from a playlist, keeping the first occurrence.",
+     "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}}, "required": ["playlist_id"]}},
+    {"name": "move_playlist_tracks", "description": "Move songs before/after an anchor song, or append them to the end. Omit both anchors to append.",
+     "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "song_ids": {"type": "string", "description": "Comma-separated song IDs to move"}, "before_song_id": {"type": "integer", "description": "Insert before this song ID"}, "after_song_id": {"type": "integer", "description": "Insert after this song ID"}}, "required": ["playlist_id", "song_ids"]}},
+    {"name": "sort_playlist_tracks", "description": "Sort a playlist by title, artist, album or release year using track metadata.",
+     "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "by": {"type": "string", "description": "title, artist, album or year (default artist)"}, "descending": {"type": "boolean", "description": "true for descending order"}}, "required": ["playlist_id"]}},
+    {"name": "merge_playlists", "description": "Append songs from one or more playlists into a target playlist, skipping duplicates.",
+     "inputSchema": {"type": "object", "properties": {"target_playlist_id": {"type": "integer", "description": "Destination playlist ID"}, "source_playlist_ids": {"type": "string", "description": "Comma-separated source playlist IDs (max 20)"}}, "required": ["target_playlist_id", "source_playlist_ids"]}},
+    {"name": "get_song_lyrics", "description": "Get lyrics (and translation if available) for a song.",
+     "inputSchema": {"type": "object", "properties": {"song_id": {"type": "integer", "description": "Song ID"}}, "required": ["song_id"]}},
+    _tool_spec("get_timed_lyrics", "Read lyric timestamps and aligned translations for a song. "
+               "Returns word timings when NetEase publishes them.", {
+                   "song_id": {"type": "integer", "minimum": 1},
+                   "offset": {"type": "integer", "minimum": 0},
+                   "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+                   "include_words": {"type": "boolean", "default": True},
+               }, ("song_id",), read_only=True),
+    _tool_spec("get_current_lyrics", "Read the current lyric line and word at the selected player's playhead.", {
+        **_PLAYER_CONTROL_INPUT,
+        "before": {"type": "integer", "minimum": 0, "maximum": 5},
+        "after": {"type": "integer", "minimum": 0, "maximum": 5},
+    }, read_only=True),
+    _tool_spec("search_lyrics", "Find songs by a lyric phrase and return NetEase's matching lyric excerpt.", {
+        "query": {"type": "string", "maxLength": 100}, "offset": {"type": "integer", "minimum": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+    }, ("query",), read_only=True),
+    _tool_spec("find_lyrics_by_theme", "Find songs for a lyric theme and related phrases. "
+               "When inspired by a specific song, read its lyrics and supply descriptive keywords and its ID.", {
+                   "theme": {"type": "string", "maxLength": 100},
+                   "keywords": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 100}},
+                   "seed_song_id": {"type": "integer", "minimum": 1},
+                   "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 10},
+               }, ("theme",), read_only=True),
+    {"name": "get_song_url", "description": "Get a playable CDN URL and a signed stream/player URL for a song. Levels: standard, higher, exhigh, lossless, hires.",
+     "inputSchema": {"type": "object", "properties": {"song_id": {"type": "integer", "description": "Song ID"}, "level": {"type": "string", "description": "Audio quality (default standard)"}, "title": {"type": "string", "description": "Optional title for the player page"}, "artist": {"type": "string", "description": "Optional artist for the player page"}}, "required": ["song_id"]}},
+    {"name": "get_song_details", "description": "Get song and album IDs, official cover URLs, duration and release year. Max 50 songs per call.",
+     "inputSchema": {"type": "object", "properties": {"song_ids": {"type": "string", "description": "Comma-separated song IDs (max 50)"}}, "required": ["song_ids"]}},
+    {"name": "get_artist_hot_songs", "description": "Get an artist's top 20 hot songs.",
+     "inputSchema": {"type": "object", "properties": {"artist_id": {"type": "integer", "description": "Artist ID"}}, "required": ["artist_id"]}},
+    {"name": "get_artist_details", "description": "Get an artist profile, aliases, counts and description.",
+     "inputSchema": {"type": "object", "properties": {"artist_id": {"type": "integer", "description": "Artist ID"}}, "required": ["artist_id"]}},
+    {"name": "get_artist_albums", "description": "List an artist's albums with paging.",
+     "inputSchema": {"type": "object", "properties": {"artist_id": {"type": "integer", "description": "Artist ID"}, "offset": {"type": "integer", "description": "Start offset (default 0)"}, "limit": {"type": "integer", "description": "Max albums (1-100, default 30)"}}, "required": ["artist_id"]}},
+    {"name": "get_album_details", "description": "Get album metadata, release date, description and cover.",
+     "inputSchema": {"type": "object", "properties": {"album_id": {"type": "integer", "description": "Album ID"}}, "required": ["album_id"]}},
+    {"name": "get_album_songs", "description": "List songs on an album with duration and release year.",
+     "inputSchema": {"type": "object", "properties": {"album_id": {"type": "integer", "description": "Album ID"}, "limit": {"type": "integer", "description": "Max songs (1-500, default 100)"}}, "required": ["album_id"]}},
+    {"name": "get_artist_similar", "description": "Find artists similar to a given artist.",
+     "inputSchema": {"type": "object", "properties": {"artist_id": {"type": "integer", "description": "Artist ID"}}, "required": ["artist_id"]}},
+    {"name": "get_personal_fm", "description": "Get personal FM recommendations (algorithmically curated).",
+     "inputSchema": {"type": "object", "properties": {}}},
+    _tool_spec("recommend_music", "Explainably recommend and deduplicate tracks using plays, red hearts, daily "
+               "recommendations and similar songs. Includes an observed preference profile. "
+               "Use explore for broader discovery or supply a NetEase category, such as 爵士.", {
+                   "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+                   "seed_song_id": {"type": "integer", "minimum": 1},
+                   "include_heard": {"type": "boolean", "default": False},
+                   "mode": {"type": "string", "enum": ["balanced", "explore"], "default": "balanced"},
+                   "genre": {"type": "string", "maxLength": 40},
+               }, read_only=True),
+    _tool_spec("save_recommendations", "Save explicitly selected song IDs to an owned playlist, skipping duplicates. "
+               "Provide an existing playlist_id or a name to create a private playlist.", {
+                   "song_ids": dict(_PLAYER_IDS, minItems=1), "playlist_id": {"type": "integer", "minimum": 1},
+                   "name": {"type": "string", "maxLength": 100},
+               }, ("song_ids",)),
+    {"name": "get_liked_songs", "description": "Get liked (red-heart) songs; by default includes track details. Use offset/limit to page.",
+     "inputSchema": {"type": "object", "properties": {"offset": {"type": "integer", "description": "Start offset (default 0)"}, "limit": {"type": "integer", "description": "Max songs (1-500, default 100)"}, "details": {"type": "boolean", "description": "Include title/artist/album (default true)"}}}},
+    {"name": "account_status", "description": "Check whether the NetEase cookie is still logged in, and as which account.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "get_listening_profile", "description": "Summarise listening taste: top artists, albums and songs this week and of all time.",
+     "inputSchema": {"type": "object", "properties": {"top": {"type": "integer", "description": "How many of each to list (1-30, default 10)"}}}},
+    _tool_spec("get_listening_report", "Compare monthly or yearly listening, artist preference changes, repeats, "
+               "known styles and daytime patterns. Separates NetEase's recent snapshot from measured host playback.", {
+                   "period": {"type": "string", "enum": ["month", "year"], "default": "month"},
+                   "date": {"type": "string", "description": "YYYY-MM for a month or YYYY for a year. Defaults to current."},
+                   "source": {"type": "string", "enum": ["both", "netease_recent", "mcp_host"], "default": "both"},
+                   "top": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+               }, read_only=True),
+    {"name": "get_song_comments", "description": "Read a song's hot comments (or the latest ones).",
+     "inputSchema": {"type": "object", "properties": {"song_id": {"type": "integer", "description": "Song ID"}, "hot": {"type": "boolean", "description": "true=hot comments (default), false=latest"}, "limit": {"type": "integer", "description": "Number of comments (1-50, default 10)"}}, "required": ["song_id"]}},
+    {"name": "get_similar_songs", "description": "Find songs similar to a given song.",
+     "inputSchema": {"type": "object", "properties": {"song_id": {"type": "integer", "description": "Song ID"}}, "required": ["song_id"]}},
+    {"name": "get_private_messages", "description": "List recent private-message conversations, or read the messages with one user.",
+     "inputSchema": {"type": "object", "properties": {"user_id": {"type": "integer", "description": "Other user's ID; omit to list conversations"}, "limit": {"type": "integer", "description": "Max items (1-100, default 20)"}}}},
+    {"name": "send_private_message", "description": "Send a text private message to a NetEase user. Only send when the account owner asked for it.",
+     "inputSchema": {"type": "object", "properties": {"user_id": {"type": "integer", "description": "Recipient user ID"}, "text": {"type": "string", "description": "Message text (max 500 characters)"}}, "required": ["user_id", "text"]}},
+    _tool_spec("search_users", "Search public NetEase user profiles by nickname.", _PAGE_SEARCH, ("query",), read_only=True),
+    _tool_spec("search_playlists", "Search public NetEase playlists by keyword.", _PAGE_SEARCH, ("query",), read_only=True),
+    _tool_spec("get_user_public_playlists", "List the public playlists visible for a NetEase user.", {
+        "user_id": _SOCIAL_ID, "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+        "offset": {"type": "integer", "minimum": 0},
+    }, ("user_id",), read_only=True),
+    _tool_spec("follow_user", "Follow or unfollow a specific NetEase user.", {
+        "user_id": _SOCIAL_ID, "follow": {"type": "boolean", "default": True},
+    }, ("user_id",)),
+    _tool_spec("follow_artist", "Follow or unfollow a specific NetEase artist.", {
+        "artist_id": _SOCIAL_ID, "follow": {"type": "boolean", "default": True},
+    }, ("artist_id",)),
+    _tool_spec("subscribe_playlist", "Collect or uncollect a specific NetEase playlist.", {
+        "playlist_id": _SOCIAL_ID, "subscribe": {"type": "boolean", "default": True},
+    }, ("playlist_id",)),
+    _tool_spec("share_music", "Send a song or playlist to one NetEase user via private message. "
+               "Only send when the account owner explicitly asks.", {
+                   **_SOCIAL_ITEM, "user_id": _SOCIAL_ID,
+               }, ("resource_type", "resource_id", "user_id")),
+    _tool_spec("post_comment", "Publish a comment on a NetEase song or playlist. "
+               "Only publish the specified text and target when the account owner explicitly asks.",
+               _SOCIAL_ITEM, ("resource_type", "resource_id", "text")),
+    _tool_spec("run_music_workflow", "Discover unheard music by genre or seed, group liked songs, "
+               "or generate a monthly/yearly listening report.", _WORKFLOW_SCHEMA, ("workflow",), read_only=True),
+    _tool_spec("build_music_playlist", "Run a discovery or organize_likes workflow and save its output. "
+               "Provide an existing owned playlist ID or a name to create a private playlist.", {
+                   **_WORKFLOW_SCHEMA,
+                   "workflow": {"type": "string", "enum": ["discover", "organize_likes"]},
+                   "playlist_id": {"type": "integer", "minimum": 1},
+                   "name": {"type": "string", "maxLength": 100},
+                   "group": {"type": "string", "description": "Optional organize_likes group name from a preview."},
+               }, ("workflow",)),
+    _tool_spec("create_music_schedule", "Schedule a music workflow on the server. Optionally append the output "
+               "to one existing playlist owned by the account. Requires the owner's explicit schedule request.", {
+                   **_WORKFLOW_SCHEMA,
+                   "cadence": {"type": "string", "enum": list(CADENCES), "default": "weekly"},
+                   "start_at": {"type": "string", "format": "date-time", "description": "First run with timezone."},
+                   "playlist_id": {"type": "integer", "minimum": 1},
+               }, ("workflow",)),
+    _tool_spec("list_music_schedules", "List scheduled music workflows for the active account.", read_only=True),
+    _tool_spec("get_music_schedule", "Read a schedule's next run, last status and last result.",
+               {"schedule_id": _SCHEDULE_ID_SCHEMA}, ("schedule_id",), read_only=True),
+    _tool_spec("manage_music_schedule", "Pause, resume, run now, or remove one music schedule. "
+               "Remove deletes its saved result along with the schedule.", {
+                   "schedule_id": _SCHEDULE_ID_SCHEMA,
+                   "action": {"type": "string", "enum": ["pause", "resume", "run", "remove"]},
+               }, ("schedule_id", "action")),
+]
+
+TOOL_DISPATCH = {
+    "search_song": search_song,
+    "search_artist": search_artist,
+    "play_music": play_music,
+    "play_song": play_song,
+    "get_app_playback_link": get_app_playback_link,
+    "pause_song": lambda params: _targeted_player_action(params, "pause", True),
+    "resume_song": lambda params: _targeted_player_action(params, "pause", False),
+    "next_song": lambda params: _targeted_player_action(params, "step", 1),
+    "previous_song": lambda params: _targeted_player_action(params, "step", -1),
+    "stop_song": lambda params: _targeted_player_action(params, "stop"),
+    "seek_song": seek_song,
+    "set_volume": set_volume,
+    "get_playback_state": lambda params: _targeted_player_action(params, "state"),
+    "get_playback_queue": lambda params: _targeted_player_action(params, "queue_state"),
+    "queue_songs": queue_songs,
+    "set_playback_mode": set_playback_mode,
+    "get_play_history": get_play_history,
+    "get_recent_plays": get_recent_plays,
+    "daily_recommend": daily_recommend,
+    "list_my_playlists": list_my_playlists,
+    "get_playlist_songs": get_playlist_songs,
+    "get_private_radar": get_private_radar,
+    "create_playlist": create_playlist,
+    "add_to_playlist": add_to_playlist,
+    "remove_from_playlist": remove_from_playlist,
+    "like_song": like_song,
+    "update_playlist_description": update_playlist_description,
+    "reorder_playlist_tracks": reorder_playlist_tracks,
+    "rename_playlist": rename_playlist,
+    "update_playlist_cover": update_playlist_cover,
+    "delete_playlist": delete_playlist,
+    "dedupe_playlist": dedupe_playlist,
+    "move_playlist_tracks": move_playlist_tracks,
+    "sort_playlist_tracks": sort_playlist_tracks,
+    "merge_playlists": merge_playlists,
+    "get_song_lyrics": get_song_lyrics,
+    "get_timed_lyrics": get_timed_lyrics,
+    "get_current_lyrics": get_current_lyrics,
+    "search_lyrics": search_lyrics,
+    "find_lyrics_by_theme": find_lyrics_by_theme,
+    "get_song_url": get_song_url,
+    "get_song_details": get_song_details,
+    "get_artist_hot_songs": get_artist_hot_songs,
+    "get_artist_details": get_artist_details,
+    "get_artist_albums": get_artist_albums,
+    "get_album_details": get_album_details,
+    "get_album_songs": get_album_songs,
+    "get_artist_similar": get_artist_similar,
+    "get_personal_fm": get_personal_fm,
+    "recommend_music": recommend_music,
+    "save_recommendations": save_recommendations,
+    "get_liked_songs": get_liked_songs,
+    "account_status": account_status,
+    "get_listening_profile": get_listening_profile,
+    "get_listening_report": get_listening_report,
+    "get_song_comments": get_song_comments,
+    "get_similar_songs": get_similar_songs,
+    "get_private_messages": get_private_messages,
+    "send_private_message": send_private_message,
+    "search_users": search_users,
+    "search_playlists": search_playlists,
+    "get_user_public_playlists": get_user_public_playlists,
+    "follow_user": follow_user,
+    "follow_artist": follow_artist,
+    "subscribe_playlist": subscribe_playlist,
+    "share_music": share_music,
+    "post_comment": post_comment,
+    "run_music_workflow": run_music_workflow,
+    "build_music_playlist": build_music_playlist,
+    "create_music_schedule": create_music_schedule,
+    "list_music_schedules": list_music_schedules,
+    "get_music_schedule": get_music_schedule,
+    "manage_music_schedule": manage_music_schedule,
+}
+
+# Tools that change the NetEase account, host playback or schedules.
+WRITE_TOOLS = frozenset({
+    "create_playlist", "add_to_playlist", "remove_from_playlist", "like_song",
+    "update_playlist_description", "reorder_playlist_tracks", "rename_playlist",
+    "delete_playlist", "dedupe_playlist", "move_playlist_tracks",
+    "sort_playlist_tracks", "merge_playlists", "send_private_message",
+    "update_playlist_cover", "save_recommendations",
+    "play_song", "pause_song", "resume_song", "next_song", "previous_song",
+    "stop_song", "seek_song", "set_volume", "queue_songs", "set_playback_mode",
+    "follow_user", "follow_artist", "subscribe_playlist", "share_music", "post_comment",
+    "build_music_playlist", "create_music_schedule", "manage_music_schedule",
+    # Optional extensions (loaded only when their env flag is on).
+    "together_send_chat", "together_control", "together_queue_next", "together_leave",
+})
+
+# --- MCP protocol ---
+# Streamable HTTP (POST /mcp) is the main transport. The older HTTP+SSE pair
+# (GET /sse + POST /message) is kept for clients that still use it.
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
+MAX_BODY_BYTES = 1 << 20
+
+_sessions = {}          # Mcp-Session-Id -> {"version": str, "created": float}
+_sse_sessions = {}      # legacy sessionId -> queue.Queue of outgoing messages
+_sessions_lock = threading.Lock()
+
+def _rpc_error(req_id, code, message):
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+def negotiate_version(requested):
+    return requested if requested in SUPPORTED_PROTOCOL_VERSIONS else LATEST_PROTOCOL_VERSION
+
+_PLAYBACK_ARTWORK_TOOLS = frozenset({
+    "play_song", "get_app_playback_link", "next_song", "previous_song", "get_playback_state",
+})
+
+def _playback_cover_content(track):
+    url = track.get("cover_url")
+    if not url:
+        return None
+    try:
+        image, _, content_type = read_image(_CORE_REF, None, url.partition("?")[0] + "?param=256y256", timeout=3)
+    except CoverError:
+        return None
+    return {"type": "image", "data": base64.b64encode(image).decode("ascii"), "mimeType": content_type}
+
+def call_tool(name, arguments, auth=None):
+    """Run one tool and wrap its dict result as MCP tool content."""
+    denied = tool_permission_error(name, auth)
+    if denied:
+        return {"content": [{"type": "text", "text": json.dumps({"error": denied}, ensure_ascii=False)}],
+                "isError": True}
+    handler = TOOL_DISPATCH[name]
+    logger.info(f"Tool call: {name}")
+    if REMOTE_PLAYBACK is not None and is_playback_call(name, arguments):
+        try:
+            return REMOTE_PLAYBACK.call(name, arguments)
+        except BridgeError as error:
+            payload = {"target": arguments.get("target", "mcp_host"), "playback_host": "paired_mac",
+                       "error": str(error)}
+            return {"isError": True, "content": [{"type": "text", "text": json.dumps(payload)}]}
+    try:
+        tool_result = handler(arguments)
+    except Exception as e:
+        logger.error(f"Tool error [{name}]: {type(e).__name__}: {e}")
+        return {"content": [{"type": "text", "text": json.dumps({"error": str(e)}, ensure_ascii=False)}], "isError": True}
+    result = {"content": [{"type": "text", "text": json.dumps(tool_result, ensure_ascii=False)}]}
+    if isinstance(tool_result, dict) and "error" in tool_result:
+        result["isError"] = True
+    elif name in _PLAYBACK_ARTWORK_TOOLS:
+        result["structuredContent"] = tool_result
+        cover = _playback_cover_content(_object(tool_result.get("track")))
+        if cover:
+            result["content"].append(cover)
+    return result
+
+def handle_rpc(message, auth=None):
+    """Handle one JSON-RPC message. Returns the response dict, or None for notifications/responses."""
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        return _rpc_error(None, -32600, "Invalid Request")
+    if "method" not in message:
+        return None  # a response to something we never asked; nothing to answer
+    method, req_id = message.get("method"), message.get("id")
+    if "id" not in message:
+        return None  # notification (notifications/initialized, notifications/cancelled, ...)
+    params = message.get("params", {})
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return _rpc_error(req_id, -32602, "params must be an object")
+    if method == "initialize":
+        mac_target = ("the paired Mac. Mac and mpv playback require that Mac to be online and connected. "
+                      if REMOTE_PLAYBACK is not None else "the Mac running this server. ")
+        result = {"protocolVersion": negotiate_version(params.get("protocolVersion")),
+                  "capabilities": {"tools": {"listChanged": False}, "resources": {}},
+                  "serverInfo": {"name": "netease-music-studio", "version": VERSION},
+                  "instructions": (
+                      "Read the user's NetEase Cloud Music account: playlists, listening history, "
+                      "liked songs, Private Radar, recommendations, lyrics and playable URLs. "
+                      "Use play_song with target macos when asked for the official NetEase app on "
+                      + mac_target + "Keep target macos on follow-up controls and status "
+                      "queries after selecting that app in this conversation (including 'pause' or 'next'). "
+                      "Use mcp_host for mpv. For either player, use track.cover_url to show official "
+                      "artwork when available instead of searching for an image. Do not report a command "
+                      "as confirmed when its status is dispatched. "
+                      "For the user's iPhone, call get_app_playback_link for the plugin's inline card. "
+                      "Use its button when the card is visible; otherwise present url unchanged as "
+                      "'Open in NetEase Music', with web_url only as a browser fallback. When the intended "
+                      "device is unclear, ask rather than "
+                      "guessing the device from request metadata. Do not start host playback for an "
+                      "iPhone request or claim native playback from a link or a dispatch receipt. "
+                      "Write tools require the netease.write scope and should only be used when "
+                      "the account owner explicitly asks."
+                  )}
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": [tool for tool in TOOLS if tool_allowed(tool["name"], auth)]}
+    elif method == "resources/list":
+        result = {"resources": [WIDGET_RESOURCE]}
+    elif method == "resources/templates/list":
+        result = {"resourceTemplates": []}
+    elif method == "resources/read":
+        uri = params.get("uri")
+        if not isinstance(uri, str):
+            return _rpc_error(req_id, -32602, "uri must be a string")
+        if uri != WIDGET_RESOURCE["uri"]:
+            return _rpc_error(req_id, -32002, "Resource not found")
+        try:
+            result = {"contents": [read_widget(PUBLIC_URL)]}
+        except (OSError, UnicodeError):
+            logger.error("Could not read the bundled iPhone playback widget")
+            return _rpc_error(req_id, -32603, "Playback widget unavailable")
+    elif method == "tools/call":
+        name = params.get("name", "")
+        arguments = params.get("arguments", {})
+        if arguments is None:
+            arguments = {}
+        if not isinstance(name, str):
+            return _rpc_error(req_id, -32602, "tool name must be a string")
+        if not isinstance(arguments, dict):
+            return _rpc_error(req_id, -32602, "arguments must be an object")
+        if name not in TOOL_DISPATCH:
+            return _rpc_error(req_id, -32602, f"Unknown tool: {name}")
+        denied = tool_permission_error(name, auth)
+        if denied:
+            return {"jsonrpc": "2.0", "id": req_id, "result": {
+                "content": [{"type": "text", "text": json.dumps({"error": denied}, ensure_ascii=False)}],
+                "isError": True}}
+        result = call_tool(name, arguments, auth)
+    else:
+        return _rpc_error(req_id, -32601, f"Method not found: {method}")
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+def handle_payload(payload, auth=None):
+    """A single message or a batch. Returns (response or None, negotiated version if it held an initialize)."""
+    if isinstance(payload, list) and not payload:
+        return _rpc_error(None, -32600, "Empty batch"), None
+    messages = payload if isinstance(payload, list) else [payload]
+    init_version = None
+    responses = []
+    for message in messages:
+        response = handle_rpc(message, auth)
+        if response is not None:
+            responses.append(response)
+            if "result" in response and message.get("method") == "initialize":
+                init_version = response["result"]["protocolVersion"]
+    if not responses:
+        return None, init_version
+    return (responses if isinstance(payload, list) else responses[0]), init_version
+
+def _parse_http_origin(origin):
+    """Parse an HTTP(S) Origin header into (scheme, host_lower, port), or None."""
+    if not isinstance(origin, str) or not origin or not origin.isascii():
+        return None
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in origin):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(origin)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (parsed.scheme not in ('http', 'https') or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.path or parsed.query or parsed.fragment
+            or '?' in origin or '#' in origin or parsed.netloc.endswith(':')):
+        return None
+    if port is not None and not 1 <= port <= 65535:
+        return None
+    resolved_port = port if port is not None else (443 if parsed.scheme == 'https' else 80)
+    return parsed.scheme, parsed.hostname.lower(), resolved_port
+
+def origin_allowed(origin):
+    """No Origin header = not a browser (allowed). Browsers: localhost or MCP_ALLOWED_ORIGINS only,
+    so a random web page cannot drive the logged-in account (DNS rebinding / CSRF)."""
+    if not origin:
+        return True
+    cleaned = origin.rstrip('/')
+    parsed = _parse_http_origin(cleaned)
+    if parsed is None:
+        return False
+    if cleaned in ALLOWED_ORIGINS or '*' in ALLOWED_ORIGINS:
+        return True
+    return parsed[1] in ('localhost', '127.0.0.1', '::1')
+
+def authenticate(header):
+    """Return an auth context for a Bearer header, or None.
+
+    - static MCP_AUTH_TOKEN / MCP_ACCESS_TOKEN: full access (legacy/CLI)
+    - OAuth access token: scopes from the token
+    - no auth configured at all: anonymous full access (local development only)
+    """
+    if not AUTH_TOKEN and not OAUTH:
+        return {"kind": "anonymous", "scopes": list(DEFAULT_SCOPES)}
+    scheme, _, supplied = (header or '').partition(' ')
+    supplied = supplied.strip()
+    if scheme.lower() == 'bearer' and supplied:
+        if AUTH_TOKEN and hmac.compare_digest(supplied.encode(), AUTH_TOKEN.encode()):
+            return {"kind": "static", "scopes": list(DEFAULT_SCOPES)}
+        if OAUTH:
+            claims = OAUTH.access_claims(supplied)
+            if claims is not None:
+                return {"kind": "oauth", "claims": claims,
+                        "scopes": sorted(scope_set(claims.get("scope")))}
+    return None
+
+def token_ok(header):
+    return authenticate(header) is not None
+
+def tool_permission_error(name, auth):
+    """Why a tool may not be called, or None."""
+    if READ_ONLY and name in WRITE_TOOLS:
+        return "Server is in read-only mode (MCP_READ_ONLY=true)"
+    if auth and auth.get("kind") == "oauth" and name in WRITE_TOOLS:
+        if WRITE_SCOPE not in set(auth.get("scopes") or []):
+            return f"{WRITE_SCOPE} scope is required for this tool"
+    return None
+
+def tool_allowed(name, auth):
+    return tool_permission_error(name, auth) is None
+
+class MCPHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    timeout = 30
+
+    # -- plumbing --
+    def _cors(self):
+        origin = self.headers.get('Origin')
+        if origin and origin_allowed(origin):
+            self.send_header('Access-Control-Allow-Origin', origin)
+            self.send_header('Vary', 'Origin')
+            self.send_header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
+            self.send_header('Access-Control-Allow-Headers',
+                             'Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID')
+            self.send_header('Access-Control-Expose-Headers', 'Mcp-Session-Id, WWW-Authenticate')
+
+    def _send(self, status, data=None, headers=None):
+        body = b'' if data is None else json.dumps(data, ensure_ascii=False).encode()
+        if status >= 400:
+            # The request body may be unread; do not let it leak into a next keep-alive request.
+            self.close_connection = True
+        self.send_response(status)
+        self._cors()
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        if data is not None:
+            self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        if self.close_connection:
+            self.send_header('Connection', 'close')
+        self.end_headers()
+        if body and self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def _send_html(self, content, status=200, csp=None, headers=None, referrer_policy='no-referrer'):
+        body = content.encode('utf-8')
+        if status >= 400:
+            self.close_connection = True
+        self.send_response(status)
+        self._cors()
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Referrer-Policy', referrer_policy)
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Content-Security-Policy', csp or (
+            "default-src 'none'; img-src data:; style-src 'unsafe-inline'; "
+            "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        if self.close_connection:
+            self.send_header('Connection', 'close')
+        self.end_headers()
+        if body and self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def _send_redirect(self, location, status=302, headers=None):
+        self.send_response(status)
+        self.send_header('Location', location)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.send_header('Content-Length', '0')
+        if self.close_connection:
+            self.send_header('Connection', 'close')
+        self.end_headers()
+
+    def _client_address(self):
+        address = self.client_address[0]
+        if TRUST_PROXY:
+            # The rightmost entry is the one appended by the nearest trusted proxy;
+            # the leftmost entries are caller-controlled and must not key a limiter.
+            forwarded = (self.headers.get('X-Forwarded-For') or '').rsplit(',', 1)[-1].strip()
+            if forwarded:
+                address = forwarded[:64]
+        return address
+
+    def _login_origin_allowed(self):
+        fetch_site = (self.headers.get('Sec-Fetch-Site') or '').strip().lower()
+        if fetch_site == 'cross-site':
+            return False
+        origin = self.headers.get('Origin')
+        if not origin:
+            return True
+        if origin.strip().lower() == 'null':
+            # Browsers send Origin: null on same-origin form POSTs under no-referrer
+            # policies or privacy extensions, while attesting Sec-Fetch-Site: same-origin.
+            return fetch_site == 'same-origin'
+        parsed_origin = _parse_http_origin(origin.rstrip('/'))
+        if parsed_origin is None:
+            return False
+        pub = None
+        if PUBLIC_URL:
+            try:
+                pub = _parse_http_origin(normalize_public_url(PUBLIC_URL))
+            except ValueError:
+                pub = _parse_http_origin(PUBLIC_URL.rstrip('/'))
+            if pub is not None and parsed_origin == pub:
+                return True
+        host = (self.headers.get('Host') or '').strip()
+        if host:
+            host_origin = _parse_http_origin(f"{parsed_origin[0]}://{host}")
+            if host_origin is not None and parsed_origin == host_origin:
+                if pub is None or parsed_origin[0] == 'https' or host_origin[1] in ('localhost', '127.0.0.1', '::1'):
+                    return True
+        return False
+
+    def _close_if_unexpected_body(self):
+        """Close keep-alive if a bodyless request (GET/HEAD/OPTIONS/DELETE) carries body framing."""
+        cl_headers = self.headers.get_all('Content-Length') or []
+        te_headers = self.headers.get_all('Transfer-Encoding') or []
+        if te_headers or any(val.strip() != '0' for val in cl_headers):
+            self.close_connection = True
+
+    def _path(self):
+        return urllib.parse.urlparse(self.path).path.rstrip('/') or '/'
+
+    def _guard(self):
+        """Origin + auth checks shared by every MCP route. Returns True if the request may go on."""
+        self.auth_context = None
+        if not origin_allowed(self.headers.get('Origin')):
+            logger.warning("Rejected %s %s: Origin not allowed (origin=%r)",
+                           self.command, self._path(), (self.headers.get('Origin') or '')[:120])
+            self._send(403, {"error": "Origin not allowed"})
+            return False
+        context = authenticate(self.headers.get('Authorization'))
+        if context is None:
+            headers = {'WWW-Authenticate': 'Bearer'}
+            if OAUTH:
+                headers['WWW-Authenticate'] = (
+                    f'Bearer resource_metadata="{OAUTH.resource_metadata_url}", '
+                    f'scope="{OAUTH.scope_string}"'
+                )
+            logger.info("Unauthorized %s %s (has_auth=%s)",
+                        self.command, self._path(), bool(self.headers.get('Authorization')))
+            self._send(401, {"error": "Unauthorized"}, headers)
+            return False
+        self.auth_context = context
+        return True
+
+    def _read_chunked_body(self, limit):
+        chunks = bytearray()
+        while True:
+            line = self.rfile.readline(4096)
+            if not line or not line.endswith(b'\n'):
+                return None, 400, "Malformed chunked request"
+            size_token = line.rstrip(b'\r\n').split(b';', 1)[0].strip()
+            if not size_token or len(size_token) > 16 or not all(
+                    c in b'0123456789abcdefABCDEF' for c in size_token):
+                return None, 400, "Malformed chunk size"
+            size = int(size_token, 16)
+            if size == 0:
+                for _ in range(32):
+                    trailer = self.rfile.readline(4096)
+                    if not trailer or not trailer.endswith(b'\n'):
+                        return None, 400, "Malformed chunk trailer"
+                    if trailer in (b'\r\n', b'\n'):
+                        return bytes(chunks), None, None
+                return None, 400, "Too many chunk trailers"
+            if len(chunks) + size > limit:
+                return None, 413, "Body too large"
+            part = self.rfile.read(size)
+            if len(part) != size:
+                return None, 400, "Incomplete chunk body"
+            crlf = self.rfile.readline(4)
+            if crlf not in (b'\r\n', b'\n'):
+                return None, 400, "Malformed chunk terminator"
+            chunks += part
+
+    def _read_body(self, limit):
+        """Read an HTTP request body safely (bounded Content-Length or chunked TE)."""
+        te_headers = self.headers.get_all('Transfer-Encoding') or []
+        cl_headers = self.headers.get_all('Content-Length') or []
+        if te_headers and cl_headers:
+            self.close_connection = True
+            return None, 400, "Conflicting Content-Length and Transfer-Encoding"
+        if te_headers:
+            tokens = [t.strip().lower() for h in te_headers for t in h.split(',') if t.strip()]
+            if tokens != ['chunked']:
+                self.close_connection = True
+                return None, 501, "Unsupported Transfer-Encoding"
+            data, status, msg = self._read_chunked_body(limit)
+            if status is not None:
+                self.close_connection = True
+            return data, status, msg
+        if not cl_headers:
+            if self.command in ('POST', 'PUT', 'PATCH'):
+                # A body without framing cannot be safely delimited. Close the
+                # connection so any trailing bytes are never parsed as a new request.
+                self.close_connection = True
+            return b'', None, None
+        lengths = set()
+        for raw_cl in cl_headers:
+            for item in raw_cl.split(','):
+                text = item.strip()
+                if not text or not text.isascii() or not text.isdigit() or len(text) > 16:
+                    self.close_connection = True
+                    return None, 400, "Invalid Content-Length"
+                lengths.add(int(text))
+        if len(lengths) != 1:
+            self.close_connection = True
+            return None, 400, "Conflicting Content-Length headers"
+        length = next(iter(lengths))
+        if length > limit:
+            self.close_connection = True
+            return None, 413, "Body too large"
+        if length == 0:
+            return b'', None, None
+        data = self.rfile.read(length)
+        if len(data) != length:
+            self.close_connection = True
+            return None, 400, "Incomplete request body"
+        return data, None, None
+
+    def _read_json(self):
+        data, status, msg = self._read_body(MAX_BODY_BYTES)
+        if status is not None:
+            self._send(status, _rpc_error(None, -32600, msg))
+            return None, False
+        if not data:
+            self._send(400, _rpc_error(None, -32600, "Empty request body"))
+            return None, False
+        try:
+            return json.loads(data or b'null'), True
+        except ValueError:
+            self._send(400, _rpc_error(None, -32700, "Parse error"))
+            return None, False
+
+    def _read_json_body(self, limit=65536):
+        data, status, _ = self._read_body(limit)
+        if status is not None or not data:
+            return None
+        try:
+            return json.loads(data)
+        except ValueError:
+            return None
+
+    def _read_optional_json_body(self, limit=4096):
+        """Consume an optional JSON object body so keep-alive connections stay in sync."""
+        data, status, msg = self._read_body(limit)
+        if status is not None:
+            self._send(status, {"error": msg}, {'Cache-Control': 'no-store'})
+            return False
+        if not data:
+            return True
+        try:
+            parsed = json.loads(data)
+        except ValueError:
+            self._send(400, {"error": "Invalid JSON body"}, {'Cache-Control': 'no-store'})
+            return False
+        if not isinstance(parsed, dict):
+            self._send(400, {"error": "JSON object required"}, {'Cache-Control': 'no-store'})
+            return False
+        return True
+
+    def _read_form_body(self, limit=65536):
+        data, status, _ = self._read_body(limit)
+        if status is not None:
+            return None
+        try:
+            raw = data.decode('utf-8')
+        except UnicodeDecodeError:
+            return None
+        parsed = urllib.parse.parse_qs(raw, keep_blank_values=True)
+        return {key: values[-1] for key, values in parsed.items()}
+
+    # -- routes --
+    def do_OPTIONS(self):
+        self._close_if_unexpected_body()
+        self._send(204 if origin_allowed(self.headers.get('Origin')) else 403)
+
+    def _query(self):
+        return {key: values[-1] for key, values in
+                urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).items()}
+
+    def do_GET(self):
+        self._close_if_unexpected_body()
+        path = self._path()
+        if path == '/health':
+            return self._send(200, {"status": "ok", "tools": len(TOOLS), "version": VERSION,
+                                    "read_only": READ_ONLY, "oauth": bool(OAUTH)})
+        if OAUTH and path in {
+            '/.well-known/oauth-protected-resource',
+            '/.well-known/oauth-protected-resource/mcp',
+        }:
+            return self._send(200, OAUTH.protected_resource_metadata(),
+                              {'Cache-Control': 'no-store'})
+        if OAUTH and path in {'/.well-known/oauth-authorization-server',
+                              '/.well-known/openid-configuration'}:
+            return self._send(200, OAUTH.authorization_server_metadata(),
+                              {'Cache-Control': 'no-store'})
+        if OAUTH and path == '/authorize':
+            return self._handle_authorize_page()
+        if path == '/login':
+            return self._handle_login_page()
+        if path.startswith('/stream/'):
+            return self._handle_stream(head=False)
+        if path == '/player':
+            return self._handle_player()
+        if not self._guard():
+            return
+        if path == '/mcp':
+            # This server never pushes unrequested messages, so it offers no GET stream.
+            return self._send(405, {"error": "Method not allowed"}, {'Allow': 'POST, DELETE'})
+        if path == '/sse':
+            return self._handle_sse()
+        self._send(404, {"error": "Not found"})
+
+    def do_HEAD(self):
+        self._close_if_unexpected_body()
+        path = self._path()
+        if path == '/health':
+            return self._send(200, {"status": "ok", "tools": len(TOOLS), "version": VERSION,
+                                    "read_only": READ_ONLY, "oauth": bool(OAUTH)})
+        if path.startswith('/stream/'):
+            return self._handle_stream(head=True)
+        self._send(405, {"error": "Method not allowed"}, {'Allow': 'GET'})
+
+    def do_DELETE(self):
+        self._close_if_unexpected_body()
+        if not self._guard():
+            return
+        if self._path() != '/mcp':
+            return self._send(404, {"error": "Not found"})
+        sid = self.headers.get('Mcp-Session-Id')
+        with _sessions_lock:
+            known = _sessions.pop(sid, None) if sid else None
+        self._send(204 if known else 404)
+
+    def do_POST(self):
+        path = self._path()
+        if OAUTH and path == '/register':
+            return self._handle_register()
+        if OAUTH and path == '/authorize':
+            return self._handle_authorize_submit()
+        if OAUTH and path == '/token':
+            return self._handle_token()
+        if path == '/login':
+            return self._handle_login_submit()
+        if path == '/login/qr':
+            return self._handle_login_qr()
+        if path == '/login/qr/poll':
+            return self._handle_login_qr_poll()
+        if path == '/login/refresh':
+            return self._handle_login_refresh()
+        if path == '/login/logout':
+            return self._handle_login_logout()
+        if path not in ('/mcp', '/message'):
+            return self._send(404, {"error": "Not found"})
+        if not self._guard():
+            return
+        if path == '/message':
+            return self._handle_legacy_post()
+        version = self.headers.get('MCP-Protocol-Version')
+        if version and version not in SUPPORTED_PROTOCOL_VERSIONS:
+            logger.warning("Rejected POST /mcp: unsupported MCP-Protocol-Version=%r", version[:64])
+            return self._send(400, _rpc_error(None, -32600, f"Unsupported MCP-Protocol-Version: {version}"))
+        sid = self.headers.get('Mcp-Session-Id')
+        if sid:
+            with _sessions_lock:
+                known = sid in _sessions
+            if not known:
+                logger.info("POST /mcp unknown session -> 404")
+                return self._send(404, _rpc_error(None, -32001, "Session not found"))
+        payload, ok = self._read_json()
+        if not ok:
+            return
+        response, init_version = handle_payload(payload, getattr(self, 'auth_context', None))
+        headers = {}
+        if init_version:
+            sid = str(uuid.uuid4())
+            with _sessions_lock:
+                _sessions[sid] = {"version": init_version, "created": time.time()}
+                if len(_sessions) > 1000:  # forget the oldest; that client just re-initializes
+                    _sessions.pop(next(iter(_sessions)))
+            headers['Mcp-Session-Id'] = sid
+        if response is None:
+            return self._send(202, None, headers)
+        self._send(200, response, headers)
+
+    # -- OAuth routes --
+    # Omit form-action on /authorize: Chromium enforces form-action across HTTP
+    # redirects, so form-action 'self' blocks the OAuth 302 back to redirect_uri.
+    _AUTHORIZE_CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"
+
+    def _oauth_error(self, exc):
+        logger.warning("OAuth %s %s -> %s %s: %s",
+                       self.command, self._path(), exc.status, exc.error, exc.description)
+        self._send(exc.status, {"error": exc.error, "error_description": exc.description},
+                   {'Cache-Control': 'no-store', 'Pragma': 'no-cache'})
+
+    def _handle_authorize_page(self):
+        params = self._query()
+        try:
+            OAUTH.validate_authorization_request(params)
+        except OAuthError as exc:
+            logger.warning("OAuth GET /authorize -> 400 %s: %s", exc.error, exc.description)
+            return self._send_html(OAUTH.authorization_page(params, exc.description), 400)
+        logger.info("OAuth GET /authorize -> 200")
+        self._send_html(OAUTH.authorization_page(params), csp=self._AUTHORIZE_CSP,
+                        referrer_policy='same-origin')
+
+    def _handle_authorize_submit(self):
+        if not self._login_origin_allowed():
+            logger.warning("OAuth POST /authorize -> 403 Origin not allowed (origin=%r, fetch_site=%r)",
+                           (self.headers.get('Origin') or '')[:120],
+                           (self.headers.get('Sec-Fetch-Site') or '')[:32])
+            return self._send(403, {"error": "Origin not allowed"}, {'Cache-Control': 'no-store'})
+        params = self._read_form_body()
+        if params is None:
+            logger.warning("OAuth POST /authorize -> 400 malformed form body")
+            return self._send_html("<h1>授权请求无效</h1><p>请求体格式错误。</p>", 400)
+        password = params.pop('password', '')
+        confirm_write = params.pop('confirm_write', '')
+        address = self._client_address()
+        try:
+            location = OAUTH.authorize(params, password, confirm_write, address)
+        except OAuthError as exc:
+            logger.warning("OAuth POST /authorize -> %s %s", exc.status, exc.error)
+            if exc.show_form:
+                return self._send_html(OAUTH.authorization_page(params, exc.description),
+                                       exc.status, csp=self._AUTHORIZE_CSP,
+                                       referrer_policy='same-origin')
+            return self._send_html(
+                "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                "<title>授权失败</title></head><body><h1>授权失败</h1><p>"
+                + html_escape(exc.description) + "</p></body></html>", exc.status)
+        logger.info("OAuth POST /authorize -> 302 (redirect to %s)",
+                    urllib.parse.urlsplit(location).netloc)
+        self._send_redirect(location)
+
+    def _handle_register(self):
+        payload = self._read_json_body()
+        if payload is None:
+            logger.warning("OAuth POST /register -> 400 invalid JSON body")
+            return self._send(400, {"error": "invalid_client_metadata",
+                                    "error_description": "request body must be a JSON object"},
+                              {'Cache-Control': 'no-store'})
+        try:
+            data = OAUTH.register_client(payload)
+        except OAuthError as exc:
+            return self._oauth_error(exc)
+        logger.info("OAuth POST /register -> 201 (client=%r)", str(data.get("client_name") or "")[:64])
+        self._send(201, data, {'Cache-Control': 'no-store'})
+
+    def _handle_token(self):
+        params = self._read_form_body()
+        if params is None:
+            logger.warning("OAuth POST /token -> 400 invalid form body")
+            return self._send(400, {"error": "invalid_request",
+                                    "error_description": "form body required"},
+                              {'Cache-Control': 'no-store', 'Pragma': 'no-cache'})
+        if not params.get('client_id'):
+            auth_hdr = self.headers.get('Authorization') or ''
+            scheme, _, b64 = auth_hdr.partition(' ')
+            if scheme.lower() == 'basic' and b64.strip():
+                try:
+                    decoded = base64.b64decode(b64.strip()).decode('utf-8')
+                    cid, sep, _ = decoded.partition(':')
+                    if sep and cid:
+                        params['client_id'] = urllib.parse.unquote_plus(cid)
+                except Exception:
+                    pass
+        try:
+            data = OAUTH.exchange_token(params)
+        except OAuthError as exc:
+            return self._oauth_error(exc)
+        logger.info("OAuth POST /token -> 200 (grant_type=%s, scope=%s)",
+                    str(params.get("grant_type") or "")[:32], data.get("scope"))
+        self._send(200, data, {'Cache-Control': 'no-store', 'Pragma': 'no-cache'})
+
+    # -- protected web QR login routes (/login) --
+    def _login_disabled_html(self):
+        self._send_html(
+            "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<title>网页登录未启用</title></head><body><h1>网页扫码登录未启用</h1>"
+            "<p>请先配置 <code>MCP_OAUTH_PASSWORD</code> 或 <code>MCP_AUTH_TOKEN</code>，"
+            "或在服务器终端运行 <code>python3 server/mcp-server/server.py --qr-login</code>。</p>"
+            "</body></html>", 403)
+
+    def _require_login_api(self):
+        wl = _web_login()
+        if not self._login_origin_allowed():
+            self._send(403, {"error": "Origin not allowed"}, {'Cache-Control': 'no-store'})
+            return None
+        if not wl.enabled:
+            self._send(403, {"error": "Web login is disabled"}, {'Cache-Control': 'no-store'})
+            return None
+        session = wl.verify_session(self.headers.get('Cookie'))
+        if session is None:
+            self._send(401, {"error": "管理会话已过期，请刷新页面重新验证"}, {'Cache-Control': 'no-store'})
+            return None
+        if not wl.verify_csrf(session, self.headers.get('X-CSRF-Token')):
+            self._send(403, {"error": "CSRF 校验失败"}, {'Cache-Control': 'no-store'})
+            return None
+        return wl, session
+
+    def _handle_login_page(self):
+        wl = _web_login()
+        if not wl.enabled:
+            return self._login_disabled_html()
+        session = wl.verify_session(self.headers.get('Cookie'))
+        if session is None:
+            return self._send_html(wl.password_page(), referrer_policy='same-origin')
+        acc = account_status({})
+        nonce = secrets.token_urlsafe(16)
+        csp = (
+            f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
+            "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        )
+        self._send_html(wl.dashboard_page(acc, session['csrf'], nonce), csp=csp,
+                        referrer_policy='same-origin')
+
+    def _handle_login_submit(self):
+        wl = _web_login()
+        if not self._login_origin_allowed():
+            return self._send(403, {"error": "Origin not allowed"}, {'Cache-Control': 'no-store'})
+        if not wl.enabled:
+            return self._login_disabled_html()
+        params = self._read_form_body()
+        if params is None:
+            return self._send_html("<h1>请求无效</h1><p>请求体格式错误。</p>", 400)
+        password = params.get('password', '')
+        try:
+            wl.check_password(self._client_address(), password)
+        except OAuthError as exc:
+            if exc.show_form:
+                return self._send_html(wl.password_page(exc.description), exc.status,
+                                       referrer_policy='same-origin')
+            return self._send_html(
+                "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                "<title>验证失败</title></head><body><h1>验证失败</h1><p>"
+                + html_escape(exc.description) + "</p></body></html>", exc.status)
+        token, _ = wl.issue_session()
+        self._send_redirect('/login', status=303, headers={'Set-Cookie': wl.set_cookie_header(token)})
+
+    def _handle_login_qr(self):
+        ctx = self._require_login_api()
+        if ctx is None:
+            return
+        if not self._read_optional_json_body():
+            return
+        wl, session = ctx
+        qr = create_qr_session(_CORE_REF)
+        if qr.get('error'):
+            return self._send(502, {"error": qr['error']}, {'Cache-Control': 'no-store'})
+        qr_id = wl.register_qr(session['jti'], qr['unikey'])
+        self._send(200, {"qr_id": qr_id, "svg": qr["svg"]}, {'Cache-Control': 'no-store'})
+
+    def _handle_login_qr_poll(self):
+        ctx = self._require_login_api()
+        if ctx is None:
+            return
+        wl, session = ctx
+        body = self._read_json_body()
+        if not isinstance(body, dict):
+            return self._send(400, {"error": "JSON object required"}, {'Cache-Control': 'no-store'})
+        qr_id = body.get('qr_id')
+        unikey = wl.lookup_qr(session['jti'], qr_id)
+        if not unikey:
+            return self._send(400, {"status": "expired", "error": "二维码会话无效或已过期"},
+                              {'Cache-Control': 'no-store'})
+        _, _, generation = _cookie_state()
+        res = poll_qr_session(_CORE_REF, unikey)
+        status = res.get('status')
+        if status == 'authorized':
+            wl.drop_qr(qr_id)
+            try:
+                apply_netease_cookie(res['cookie'], csrf=res.get('csrf', ''), persist=True,
+                                     expected_generation=generation)
+            except RuntimeError:
+                return self._send(409, {
+                    "status": "error",
+                    "error": "Cookie 已被其他登录操作更新，请重新生成二维码",
+                }, {'Cache-Control': 'no-store'})
+            except OSError as exc:
+                logger.error("Failed to save NetEase cookie to .env: %s", type(exc).__name__)
+                return self._send(500, {"status": "error", "error": "已热更新内存，但写入 .env 失败"},
+                                  {'Cache-Control': 'no-store'})
+            acc = account_status({})
+            logger.info("NetEase cookie updated via web QR login (keys: %s)",
+                        ", ".join(res.get("cookie_keys") or []))
+            return self._send(200, {
+                "status": "authorized",
+                "nickname": acc.get("nickname"),
+                "vip_type": acc.get("vip_type"),
+                "has_csrf": acc.get("has_csrf"),
+            }, {'Cache-Control': 'no-store'})
+        if status in ('expired', 'error'):
+            wl.drop_qr(qr_id)
+        safe = {k: res[k] for k in ('status', 'code', 'message', 'nickname', 'error') if k in res}
+        self._send(200, safe, {'Cache-Control': 'no-store'})
+
+    def _handle_login_refresh(self):
+        ctx = self._require_login_api()
+        if ctx is None:
+            return
+        if not self._read_optional_json_body():
+            return
+        try:
+            res = refresh_netease_cookie(_CORE_REF, persist=True)
+        except OSError as exc:
+            logger.error("Failed to save refreshed NetEase cookie to .env: %s", type(exc).__name__)
+            return self._send(500, {"ok": False, "error": "已热更新内存，但写入 .env 失败"},
+                              {'Cache-Control': 'no-store'})
+        if not res.get('ok'):
+            return self._send(502, {"ok": False, "error": res.get("error", "Cookie 刷新失败")},
+                              {'Cache-Control': 'no-store'})
+        acc = account_status({})
+        if res.get('updated'):
+            logger.info("NetEase cookie refreshed via web UI (keys: %s)",
+                        ", ".join(res.get("cookie_keys") or []))
+        self._send(200, {
+            "ok": True,
+            "updated": bool(res.get("updated")),
+            "nickname": acc.get("nickname"),
+            "has_csrf": acc.get("has_csrf"),
+        }, {'Cache-Control': 'no-store'})
+
+    def _handle_login_logout(self):
+        wl = _web_login()
+        if not self._login_origin_allowed():
+            return self._send(403, {"error": "Origin not allowed"}, {'Cache-Control': 'no-store'})
+        session = wl.verify_session(self.headers.get('Cookie'))
+        params = self._read_form_body()
+        if params is None:
+            return self._send_html("<h1>请求无效</h1><p>请求体格式错误。</p>", 400)
+        if session is not None and not wl.verify_csrf(session, params.get('csrf')):
+            return self._send_html("<h1>请求无效</h1><p>CSRF 校验失败。</p>", 403)
+        wl.revoke_session(session)
+        self._send_redirect('/login', status=303, headers={'Set-Cookie': wl.set_cookie_header('', clear=True)})
+
+    # -- media routes --
+    def _handle_player(self):
+        query = self._query()
+        song_id = _positive_song_id(query.get('song_id', ''))
+        token = query.get('token', '')
+        title = str(query.get('title', ''))[:200]
+        artist = str(query.get('artist', ''))[:200]
+        if song_id is None or STREAM_SIGNER.verify(token, song_id) is None:
+            return self._send_html(
+                "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                "<title>播放链接无效</title></head><body><h1>播放链接无效或已过期</h1>"
+                "<p>请在 AI 客户端重新调用 play_music 或 get_song_url。</p></body></html>",
+                403)
+        source = f"/stream/{song_id}?token={urllib.parse.quote(token)}"
+        heading = html_escape(title or f"歌曲 {song_id}")
+        sub = html_escape(artist) if artist else ""
+        self._send_html(
+            "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<title>" + heading + "</title><style>"
+            ":root{color-scheme:light dark}body{font:16px/1.6 system-ui,-apple-system,"
+            "'Segoe UI',sans-serif;max-width:42rem;margin:10vh auto;padding:1.5rem;color:#1f2328}"
+            "h1{font-size:1.4rem;margin:0 0 .25rem}.sub{opacity:.7;margin:0 0 1.5rem}"
+            "audio{width:100%}a{color:#1f6feb;word-break:break-all}"
+            "@media(prefers-color-scheme:dark){body{background:#0d1117;color:#e6edf3}a{color:#58a6ff}}"
+            "</style></head><body><h1>" + heading + "</h1>"
+            "<p class=\"sub\">" + sub + "</p>"
+            "<audio controls autoplay preload=\"metadata\" src=\"" + html_escape(source) + "\"></audio>"
+            "<p><a href=\"https://music.163.com/#/song?id=" + str(song_id) + "\">"
+            "在网易云音乐打开</a></p>"
+            "<p style=\"font-size:.8rem;opacity:.7\">此页面的播放令牌会在一小时后失效。</p>"
+            "</body></html>",
+            csp=("default-src 'none'; style-src 'unsafe-inline'; media-src 'self'; "
+                 "base-uri 'none'; frame-ancestors 'none'"))
+
+    def _handle_stream(self, head=False):
+        path = self._path()
+        match = re.fullmatch(r"/stream/([1-9][0-9]{0,19})", path)
+        if not match:
+            return self._send(404, {"error": "Not found"})
+        song_id = match.group(1)
+        token = self._query().get('token', '')
+        claims = STREAM_SIGNER.verify(token, song_id)
+        if claims is None:
+            return self._send(403, {"error": "Invalid or expired stream token"})
+        level = claims.get('level', 'standard')
+        range_header = self.headers.get('Range')
+        if range_header and not re.fullmatch(
+                r"bytes=(?:[0-9]+-[0-9]*|-[0-9]+)", range_header.strip()):
+            # RFC 7233 lets a server ignore an unsupported/multi-range request and
+            # send the full 200 response; that is friendlier than a broken 416.
+            range_header = None
+        upstream = None
+        resolved = None
+        for attempt in range(2):
+            resolved = resolve_song_url(song_id, level)
+            if resolved.get('error'):
+                return self._send(502, {"error": resolved['error']})
+            headers = {'User-Agent': _UA, 'Referer': 'https://music.163.com/'}
+            if range_header:
+                headers['Range'] = range_header
+            # Prefer the CDN's original scheme (source_url) for the server-side
+            # fetch; the public HTTPS rewrite is only for direct client playback.
+            candidates = []
+            for key in ('source_url', 'url'):
+                value = resolved.get(key)
+                if value and value not in candidates:
+                    candidates.append(value)
+            last_http_status = None
+            for candidate in candidates:
+                try:
+                    upstream = _media_urlopen(
+                        urllib.request.Request(candidate, headers=headers), timeout=20)
+                    break
+                except urllib.error.HTTPError as exc:
+                    status_code = exc.code
+                    content_range = exc.headers.get('Content-Range') if exc.headers else None
+                    exc.close()
+                    if status_code == 416:
+                        resp_headers = {}
+                        if content_range:
+                            cr_match = re.fullmatch(
+                                r"(?:bytes\s+)?\*/([0-9]+|\*)", content_range.strip())
+                            if cr_match:
+                                resp_headers['Content-Range'] = f"bytes */{cr_match.group(1)}"
+                        return self._send(416, {"error": "Requested range not satisfiable"}, resp_headers)
+                    last_http_status = status_code
+                except Exception:
+                    pass
+            if upstream is not None:
+                break
+            if attempt == 0:
+                with _STREAM_CACHE_LOCK:
+                    _STREAM_CACHE.pop((int(song_id), level), None)
+                continue
+            if last_http_status in (400, 403, 404):
+                return self._send(last_http_status,
+                                  {"error": "Upstream media request failed"})
+            return self._send(502, {"error": "Could not reach the media CDN"})
+        if upstream is None:
+            return self._send(502, {"error": "Could not reach the media CDN"})
+        try:
+            status = getattr(upstream, 'status', 200)
+            self.send_response(status)
+            self._cors()
+            self.send_header('Content-Type', upstream.headers.get('Content-Type') or 'audio/mpeg')
+            for name in ('Content-Length', 'Content-Range', 'Accept-Ranges', 'ETag'):
+                value = upstream.headers.get(name)
+                if value:
+                    self.send_header(name, value)
+            self.send_header('Cache-Control', 'private, max-age=300')
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            if not upstream.headers.get('Content-Length'):
+                self.close_connection = True
+                self.send_header('Connection', 'close')
+            self.end_headers()
+            if head:
+                return
+            while True:
+                chunk = upstream.read(64 * 1024)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            # A partial body cannot be followed by another response on this
+            # connection, so never let http.server reuse it.
+            self.close_connection = True
+        finally:
+            upstream.close()
+
+    # -- legacy HTTP+SSE (protocol 2024-11-05) --
+    def _handle_sse(self):
+        try:
+            self.connection.settimeout(None)
+        except OSError:
+            pass
+        sid = uuid.uuid4().hex
+        outbox = queue.Queue()
+        with _sessions_lock:
+            _sse_sessions[sid] = outbox
+        self.send_response(200)
+        self._cors()
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Cache-Control', 'no-cache')
+        self.end_headers()
+        self.close_connection = True
+        try:
+            # A relative URI: the client resolves it against the /sse URL it used.
+            self.wfile.write(f"event: endpoint\ndata: /message?sessionId={sid}\n\n".encode())
+            self.wfile.flush()
+            while True:
+                try:
+                    msg = outbox.get(timeout=25)
+                    self.wfile.write(f"event: message\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n".encode())
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+        except OSError:
+            pass
+        finally:
+            with _sessions_lock:
+                _sse_sessions.pop(sid, None)
+
+    def _handle_legacy_post(self):
+        sid = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get('sessionId', [''])[0]
+        with _sessions_lock:
+            outbox = _sse_sessions.get(sid)
+        if outbox is None:
+            return self._send(404, {"error": "Unknown sessionId"})
+        payload, ok = self._read_json()
+        if not ok:
+            return
+        response, _ = handle_payload(payload, getattr(self, 'auth_context', None))
+        if response is not None:
+            outbox.put(response)
+        self._send(202)
+
+    def log_message(self, format, *args):
+        pass
+
+class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    request_queue_size = 32
+
+def _loopback_bind():
+    if HOST.lower() == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(HOST).is_loopback
+    except ValueError:
+        return False
+
+def validate_startup():
+    """Reject unsafe or contradictory configuration before binding the port."""
+    global REMOTE_PLAYBACK
+    if bool(PUBLIC_URL) != bool(OAUTH_PASSWORD):
+        raise SystemExit("Set both MCP_PUBLIC_URL and MCP_OAUTH_PASSWORD, or neither.")
+    if PUBLIC_URL:
+        try:
+            normalize_public_url(PUBLIC_URL)
+        except ValueError as exc:
+            raise SystemExit(f"Invalid MCP_PUBLIC_URL: {exc}") from None
+        if len(OAUTH_PASSWORD) < 16:
+            raise SystemExit("MCP_OAUTH_PASSWORD must be at least 16 characters.")
+        if OAUTH_PASSWORD.lower() in {"replace_with_a_different_random_password", "change-me", "changeme"}:
+            raise SystemExit("Replace the example MCP_OAUTH_PASSWORD before starting.")
+        signing = OAUTH_SIGNING_KEY or AUTH_TOKEN
+        if not signing:
+            raise SystemExit(
+                "OAuth needs a token-signing secret: set MCP_AUTH_TOKEN or "
+                "MCP_OAUTH_SIGNING_KEY (the deployment password is not used as a key)."
+            )
+        if len(signing) < 24:
+            raise SystemExit(
+                "OAuth needs a signing secret of at least 24 characters: set MCP_AUTH_TOKEN "
+                "or MCP_OAUTH_SIGNING_KEY."
+            )
+        if signing.lower() in {"replace_with_a_long_random_secret",
+                               "replace_with_another_long_random_secret",
+                               "change-me", "changeme"}:
+            raise SystemExit("Replace the example token/signing key before enabling OAuth.")
+        if AUTH_TOKEN and hmac.compare_digest(OAUTH_PASSWORD.encode(), AUTH_TOKEN.encode()):
+            raise SystemExit("MCP_OAUTH_PASSWORD must be different from MCP_AUTH_TOKEN.")
+        if OAUTH_SIGNING_KEY and hmac.compare_digest(
+                OAUTH_PASSWORD.encode(), OAUTH_SIGNING_KEY.encode()):
+            raise SystemExit("MCP_OAUTH_PASSWORD must be different from MCP_OAUTH_SIGNING_KEY.")
+    if not (AUTH_TOKEN or OAUTH or ALLOW_UNAUTHENTICATED or _loopback_bind()):
+        raise SystemExit(
+            "A non-loopback listener requires MCP_AUTH_TOKEN or OAuth. "
+            "Bind MCP_HOST=127.0.0.1 for local use, or explicitly set MCP_ALLOW_UNAUTHENTICATED=true."
+        )
+    if PLAYER_MAC_ENABLED and not (AUTH_TOKEN or OAUTH):
+        raise SystemExit("MCP_PLAYER_MAC_ENABLED requires MCP_AUTH_TOKEN or OAuth.")
+    if PLAYBACK_BRIDGE_PORT or PLAYBACK_BRIDGE_TOKEN_FILE:
+        if not (AUTH_TOKEN or OAUTH):
+            raise SystemExit("The playback bridge requires authenticated MCP access.")
+        if (not re.fullmatch(r"[0-9]{4,5}", PLAYBACK_BRIDGE_PORT)
+                or not 1024 <= int(PLAYBACK_BRIDGE_PORT) <= 65535 or not PLAYBACK_BRIDGE_TOKEN_FILE):
+            raise SystemExit("Set a valid MCP_PLAYBACK_BRIDGE_PORT and MCP_PLAYBACK_BRIDGE_TOKEN_FILE together.")
+        if PLAYER_ENABLED or PLAYER_MAC_ENABLED:
+            raise SystemExit("Disable the cloud host's local players when using the Mac playback bridge.")
+        if int(PLAYBACK_BRIDGE_PORT) == PORT:
+            raise SystemExit("The playback bridge port must differ from the MCP listener port.")
+        try:
+            token = bridge_token(PLAYBACK_BRIDGE_TOKEN_FILE)
+        except (OSError, ValueError):
+            raise SystemExit("Could not read a valid private playback bridge token file.") from None
+        if AUTH_TOKEN and hmac.compare_digest(token.encode(), AUTH_TOKEN.encode()):
+            raise SystemExit("The playback bridge token must differ from the MCP auth token.")
+        REMOTE_PLAYBACK = PlaybackBridge(int(PLAYBACK_BRIDGE_PORT), token)
+    else:
+        REMOTE_PLAYBACK = None
+    if PRIVATE_RADAR_ID and _positive_int(PRIVATE_RADAR_ID) is None:
+        raise SystemExit("NETEASE_PRIVATE_RADAR_ID must be a positive integer.")
+
+def _startup_checks():
+    """Log which credentials were found (key names only, never values)."""
+    jar = _parse_cookie(current_cookie())
+    logger.info("Cookie keys provided: " + (", ".join(sorted(jar)) or "(none)"))
+    if 'MUSIC_U' not in jar:
+        logger.warning("No MUSIC_U in NETEASE_COOKIE: requests are anonymous and account calls will fail")
+    if not get_csrf():
+        logger.warning("No __csrf (in NETEASE_COOKIE or NETEASE_CSRF): write operations will fail with 403")
+    if ALLOW_UNAUTHENTICATED and not (AUTH_TOKEN or OAUTH or _loopback_bind()):
+        logger.warning("MCP_ALLOW_UNAUTHENTICATED=true exposes account tools on %s without authentication", HOST)
+    if READ_ONLY:
+        logger.info("Read-only mode: write tools are hidden and rejected")
+    if OAUTH:
+        logger.info("OAuth enabled for %s (scopes: %s)", PUBLIC_URL, OAUTH.scope_string)
+
+def load_extensions():
+    """Optional extensions, each switched on by its own env flag. A failing extension is
+    logged and skipped; the core tools keep working."""
+    core = sys.modules.get(__name__, _CORE_REF)
+    if os.environ.get("TOGETHER_ENABLED", "").lower() in ("1", "true", "yes", "on"):
+        try:
+            import together
+            together.setup(core)
+            logger.info("Listen Together extension loaded")
+        except Exception as e:
+            logger.error("Listen Together extension not loaded: %s: %s", type(e).__name__, e)
+    if os.environ.get("SKETCH_ENABLED", "").lower() in ("1", "true", "yes", "on"):
+        try:
+            import sketch
+            if sketch.setup(core):
+                logger.info("Song sketch extension loaded")
+        except Exception as e:
+            logger.error("Song sketch extension not loaded: %s: %s", type(e).__name__, e)
+
+class _ModuleRef:
+    """Delegate attribute lookups to this module's globals (works under load_server too)."""
+    def __getattr__(self, name):
+        g = globals()
+        if name in g:
+            return g[name]
+        raise AttributeError(name)
+
+_CORE_REF = _ModuleRef()
+
+def _start_auto_refresh():
+    """Optionally refresh the NetEase session cookie in the background."""
+    if not AUTO_REFRESH:
+        return None
+    interval = AUTO_REFRESH_HOURS * 3600.0
+    def _loop():
+        while True:
+            time.sleep(interval)
+            try:
+                res = refresh_netease_cookie(_CORE_REF, persist=True)
+                if res.get('ok') and res.get('updated'):
+                    logger.info("Auto-refreshed NetEase cookie (keys: %s)",
+                                ", ".join(res.get("cookie_keys") or []))
+                elif not res.get('ok'):
+                    logger.warning("Auto-refresh NetEase cookie failed: %s", res.get("error"))
+            except Exception as exc:
+                logger.warning("Auto-refresh NetEase cookie error: %s", type(exc).__name__)
+    t = threading.Thread(target=_loop, name="netease-cookie-refresh", daemon=True)
+    t.start()
+    logger.info("Auto cookie refresh enabled (every %g h)", AUTO_REFRESH_HOURS)
+    return t
+
+def _parse_cli_args(argv=None):
+    parser = argparse.ArgumentParser(description="NetEase Music Studio MCP server")
+    parser.add_argument("--qr-login", action="store_true",
+                        help="Scan a NetEase Cloud Music QR code in the terminal and save cookies to .env")
+    parser.add_argument("--refresh-cookie", action="store_true",
+                        help="Refresh the current NetEase cookie via /weapi/login/token/refresh and update .env")
+    parser.add_argument("--env", default=None,
+                        help="Path to the .env file used by --qr-login / --refresh-cookie")
+    return parser.parse_args(argv)
+
+if __name__ == '__main__':
+    args = _parse_cli_args()
+    if args.qr_login or args.refresh_cookie:
+        _load_cli_env(args.env)
+    if args.qr_login:
+        sys.exit(run_cli_qr_login(_CORE_REF, env_path=args.env))
+    if args.refresh_cookie:
+        sys.exit(run_cli_refresh_cookie(_CORE_REF, env_path=args.env))
+    validate_startup()
+    load_extensions()
+    logger.info(f"Starting NetEase Music Studio v{VERSION} with {len(TOOLS)} tools on {HOST}:{PORT} (POST /mcp)")
+    _startup_checks()
+    _start_auto_refresh()
+    server = ThreadedHTTPServer((HOST, PORT), MCPHandler)
+    try:
+        _start_host_playback(server.server_address)
+        _start_music_automation()
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("Server shutting down")
+    finally:
+        if MUSIC_SCHEDULER is not None:
+            MUSIC_SCHEDULER.close()
+        if HOST_PLAYER is not None:
+            HOST_PLAYER.close()
+        server.server_close()
