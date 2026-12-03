@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from helpers import load_server, rpc_call, serve_local
-from playback_bridge import BridgeError, PlaybackBridge, bridge_token, relay_server
+from playback_bridge import BridgeError, PlaybackBridge, bridge_token, is_playback_call, relay_server
 
 
 class PlaybackBridgeTest(unittest.TestCase):
@@ -76,9 +76,20 @@ class PlaybackBridgeTest(unittest.TestCase):
             bridge.call.side_effect = BridgeError("The paired Mac did not respond.")
             result = self.cloud.call_tool("resume_song", {})
             self.assertTrue(result["isError"])
-            self.assertIn("did not respond", result["content"][0]["text"])
-            self.assertIn("paired_mac", result["content"][0]["text"])
+            payload = json.loads(result["content"][0]["text"])
+            self.assertEqual(payload["target"], "macos")
+            self.assertEqual(payload["playback_host"], "paired_mac")
+            self.assertIn("did not respond", payload["error"])
+            explicit_mpv = self.cloud.call_tool("resume_song", {"target": "mcp_host"})
+            self.assertEqual(json.loads(explicit_mpv["content"][0]["text"])["target"], "mcp_host")
             mpv.assert_not_called()
+
+    def test_is_playback_call_defaults_to_macos_and_excludes_ios_or_invalid(self):
+        self.assertTrue(is_playback_call("play_song", {"song_id": 101}))
+        self.assertTrue(is_playback_call("play_song", {"song_id": 101, "target": "macos"}))
+        self.assertTrue(is_playback_call("play_song", {"song_id": 101, "target": "mcp_host"}))
+        self.assertFalse(is_playback_call("play_song", {"song_id": 101, "target": "ios"}))
+        self.assertFalse(is_playback_call("play_song", {"song_id": 101, "target": "auto"}))
 
     def test_startup_requires_a_private_token_and_disallows_a_second_player(self):
         with tempfile.TemporaryDirectory() as directory:

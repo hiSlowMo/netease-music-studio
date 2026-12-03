@@ -177,17 +177,17 @@ ChatGPT 会自动完成：
 
 ## 播放是怎么工作的
 
-### 使用官方网易云 App
+### 使用官方网易云 App（默认）与 mpv 兜底
 
-- **Mac**：在安装官方网易云 App 的 Mac 上，以登录的桌面用户运行 MCP，配置 `MCP_PLAYER_MAC_ENABLED=true` 并启用 Bearer 或 OAuth 鉴权。对 Agent 说「用这台 Mac 的网易云播放 Locked Out」，它会用 `play_song` 的 `target: "macos"` 点播。随后在同一对话可说「暂停」「继续」「下一首」「跳到 45 秒」「现在播什么」。Agent 应继续传 `target: "macos"`，不会改控 mpv。打开的是运行 MCP 的那台 Mac。此模式不需要 mpv、辅助功能授权、模拟点击或全局媒体键。
-- **Mac 状态和限制**：可读取网易云上报的当前曲目与进度、对应歌词和客户端队列快照。队列按 App 显示顺序分页，不代表随机播放的实际顺序；无法唯一匹配曲目时，不猜歌曲 ID 或实时歌词。「停止」是暂停并回到开头，不卸载曲目。网易云的随机、单曲循环、列表循环和顺序播放互斥；当前音量和模式无法从 App 回读，返回 `dispatched` 只表示已提交指令。还不支持修改 App 队列、预载到暂停状态或通过 MCP 指定 App 音质。
+- **Mac（默认）**：在安装官方网易云 App 的 Mac 上，以登录的桌面用户运行 MCP，配置 `MCP_PLAYER_MAC_ENABLED=true` 并启用 Bearer 或 OAuth 鉴权。未显式传 `target` 时，`play_song` 及后续控制（暂停、继续、切歌、跳转、音量、状态、实时歌词）**默认优先使用本机或配对 Mac 的官方网易云 App**；若同时启用了 `MCP_PLAYER_ENABLED=true`，当网易云 App 不可用（或点播使用了仅 mpv 支持的 `queue_song_ids`、非 `standard` 音质、`start_paused`、`queue_songs`）时会自动回退到 **mpv（`mcp_host`）** 兜底，并在返回结果中标注 `target: "mcp_host"` 与 `fallback_from: "macos"`。后续未传 `target` 的控制指令会自动跟随当前活跃的播放器；若需强制锁定某一方、不做跨端回退，可显式传 `target: "macos"` 或 `target: "mcp_host"`。此模式不需要辅助功能授权、模拟点击或全局媒体键。
+- **Mac 状态和限制**：可读取网易云上报的当前曲目与进度、对应歌词和客户端队列快照。队列按 App 显示顺序分页，不代表随机播放的实际顺序；无法唯一匹配曲目时，不猜歌曲 ID 或实时歌词。「停止」是暂停并回到开头，不卸载曲目。网易云的随机、单曲循环、列表循环和顺序播放互斥；当前音量和模式无法从 App 回读，返回 `dispatched` 只表示已提交指令。还不支持修改 App 队列、预载到暂停状态或通过 MCP 指定 App 音质（不指定 `target` 且启用了 mpv 时会自动回退至 mpv 处理）。
 - **iPhone**：对 Agent 说「用网易云插件给我一张在 iPhone 打开的 Locked Out 卡片，不要在 Mac 放」。支持 MCP Apps 的客户端会用只读工具 `get_app_playback_link` 显示带官方封面的插件卡片。点卡片里的「在网易云音乐中打开」，由客户端通过官方接口交给系统；是否显示安全确认、是否进 App 及自动播放仍由 ChatGPT、iOS 和网易云决定。已连接的 ChatGPT 插件在网页版刷新后，再开新对话试用。
 - **iPhone 回退**：如果客户端没有渲染卡片，`get_app_playback_link` 仍返回原始 `url`；`play_song` 的 `target: "ios"` 继续返回纯链接。如果确认后仍没打开，复制 `url` 到 iPhone「备忘录」，长按链接并选择「在网易云音乐中打开」（若系统提供）。`web_url` 只是普通歌曲网页；`app_url` 仅供「快捷指令」等支持自定义协议的本机工具使用。MCP 不会自动跳转、远程开播或确认实机播放。
-- 不按设备提示自动选机器，Mac 和 mpv 各自维护播放。点播、切歌和读取状态时，可用的官方专辑信息在 `track.album_id`、`track.cover_url` 等字段，MCP 也会尽力附带缩略图；聊天客户端是否把图片直接显示出来由客户端决定。封面下载失败仍会返回可用的封面 URL。
+- 不按设备提示在 Mac 与 iPhone 之间自动猜设备。点播、切歌和读取状态时，可用的官方专辑信息在 `track.album_id`、`track.cover_url` 等字段，MCP 也会尽力附带缩略图；聊天客户端是否把图片直接显示出来由客户端决定。封面下载失败仍会返回可用的封面 URL。
 
-### 使用主机播放器
+### 使用主机播放器（mpv 兜底 / Linux 主机）
 
-在有音频设备的 macOS 或 Linux 主机安装 `mpv`，并在服务配置中设置 `MCP_PLAYER_ENABLED=true`。`play_song` 接受 `song_id` 或搜索词 `query`，可用 `queue_song_ids` 接上后续歌曲，或传 `start_paused: true` 只加载不播放。`queue_songs` 追加队列。`set_playback_mode` 用 `shuffle` 开关随机播放，用 `repeat` 选择 `off`、`song` 或 `queue`。
+在有音频设备的 macOS 或 Linux 主机安装 `mpv`，并在服务配置中设置 `MCP_PLAYER_ENABLED=true`。在仅启用 `MCP_PLAYER_ENABLED=true` 的主机上它作为默认播放器；与 `MCP_PLAYER_MAC_ENABLED=true` 同时启用时，它作为 Mac 网易云客户端的自动兜底播放器（也可通过 `target: "mcp_host"` 显式指定）。`play_song` 接受 `song_id` 或搜索词 `query`，可用 `queue_song_ids` 接上后续歌曲，或传 `start_paused: true` 只加载不播放。`queue_songs` 追加队列。`set_playback_mode` 用 `shuffle` 开关随机播放，用 `repeat` 选择 `off`、`song` 或 `queue`。
 
 `get_playback_state` 返回 mpv 的实际状态和进度（`backend: "mpv"`），`get_current_lyrics` 据此返回当前行及可用的逐字时点。账号 Cookie 热更新会清空主机队列。即使 Agent 在远端，声音也从运行 MCP 服务的主机输出。要从自己的电脑听歌，可在该电脑运行服务，再让 Agent 连接它。
 
@@ -195,7 +195,7 @@ ChatGPT 会自动完成：
 
 可将账号操作、报告和 iPhone 卡片部署到 Linux，同时保留 Mac 上运行的 MCP 与播放器。Mac 在回环地址运行 `playback_bridge.py --listen-port 13457 --token-file <path>`，通过 SSH 把云服务器的 `127.0.0.1:13457` 转发到 Mac 的 `127.0.0.1:13457`。两边使用同一份只用于桥接的随机令牌文件（权限 `0600`），不要复用任一 MCP 的鉴权令牌。云端设置 `MCP_PLAYBACK_BRIDGE_PORT` 和 `MCP_PLAYBACK_BRIDGE_TOKEN_FILE`，不启用云服务器自己的播放器。
 
-这种模式下 `target: "macos"` 和 `target: "mcp_host"` 分别操作配对 Mac 上的网易云和 mpv，返回 `playback_host: "paired_mac"`。Mac 离线或未登录桌面时，云端仍能提供账号和 iPhone 工具，播放不会自动改到云服务器。Mac 与云端各有自己的收听日志和任务库，历史快照不会实时同步；不要在两边同时运行同一份周期任务。
+这种模式下未指定 `target` 时会透传到配对 Mac，由 Mac 默认走官方网易云 App、必要时自动回退到 Mac 上的 mpv；显式传 `target: "macos"` 或 `target: "mcp_host"` 则严格操作配对 Mac 对应播放器，返回 `playback_host: "paired_mac"`。Mac 离线或未登录桌面时，云端仍能提供账号和 iPhone 工具，播放不会自动改到云服务器。Mac 与云端各有自己的收听日志和任务库，历史快照不会实时同步；不要在两边同时运行同一份周期任务。
 
 如果云端查歌成功但提示配对 Mac 未响应，先调用 `get_playback_state` 确认播放链路，再决定是否重试点播。使用 SSH 反向转发时，若日志提示 `remote port forwarding failed`，先确认云端回环端口是否仍被失效的旧转发会话占用。
 

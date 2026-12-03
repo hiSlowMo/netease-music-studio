@@ -345,3 +345,220 @@ class NativePlaybackToolTest(unittest.TestCase):
         self.assertEqual(result["target"], "macos")
         self.assertEqual(mac.call_count, 2)
         lyrics.assert_called_once_with(101)
+
+
+class _StubHostPlayer:
+    def __init__(self):
+        self.status = "idle"
+        self.active = False
+        self.queue = []
+        self.calls = []
+
+    def active_status(self):
+        return self.status if self.active and self.status in ("playing", "paused") else None
+
+    def has_queue(self):
+        return bool(self.queue)
+
+    def play(self, tracks, *, owner=None, expected_generation=None, start_paused=False):
+        self.calls.append(("play", list(tracks), start_paused))
+        self.queue = list(tracks)
+        self.active = True
+        self.status = "paused" if start_paused else "playing"
+        return {"status": self.status, "track": dict(tracks[0]), "queue_size": len(tracks),
+                "position_seconds": 12, "output": "mcp_host", "backend": "mpv"}
+
+    def enqueue(self, tracks, *, owner=None, expected_generation=None):
+        self.calls.append(("enqueue", list(tracks)))
+        self.queue.extend(tracks)
+        return self.queue_state()
+
+    def queue_state(self):
+        self.calls.append(("queue_state",))
+        return {"queue": [dict(track) for track in self.queue],
+                "current_index": 0 if self.active else None, "repeat": "off", "shuffle": False}
+
+    def state(self):
+        self.calls.append(("state",))
+        track = dict(self.queue[0]) if self.active and self.queue else None
+        return {"status": self.status, "track": track, "position_seconds": 12 if track else None,
+                "output": "mcp_host", "backend": "mpv"}
+
+    def pause(self, paused):
+        self.calls.append(("pause", paused))
+        self.status = "paused" if paused else "playing"
+        return self.state()
+
+    def step(self, offset):
+        self.calls.append(("step", offset))
+        self.active = True
+        self.status = "playing"
+        return self.state()
+
+    def seek(self, seconds):
+        self.calls.append(("seek", seconds))
+        return dict(self.state(), position_seconds=seconds, requested_position_seconds=seconds)
+
+    def set_volume(self, volume):
+        self.calls.append(("set_volume", volume))
+        return dict(self.state(), volume=volume)
+
+    def set_mode(self, repeat, shuffle):
+        self.calls.append(("set_mode", repeat, shuffle))
+        return {"queue": [dict(track) for track in self.queue], "current_index": 0 if self.active else None,
+                "repeat": repeat or "off", "shuffle": bool(shuffle)}
+
+    def stop(self):
+        self.calls.append(("stop",))
+        self.active = False
+        self.status = "idle"
+        return {"status": "idle", "track": None, "output": "mcp_host", "backend": "mpv"}
+
+
+class DefaultMacWithMpvFallbackTest(unittest.TestCase):
+    def setUp(self):
+        self.core = load_server({"MCP_HOST": "127.0.0.1", "MCP_PLAYER_MAC_ENABLED": "true",
+                                 "MCP_AUTH_TOKEN": "test-default-mac-token"})
+        self.song = {"id": 101, "name": "Fixture", "ar": [{"name": "Band"}], "dt": 100_000,
+                     "al": {"id": 456, "name": "Record", "picUrl": _COVER}}
+        self.core._fetch_song_details = lambda ids, **kwargs: (
+            [dict(self.song, id=song_id) for song_id in ids], None
+        )
+        self.host = _StubHostPlayer()
+        self.core.HOST_PLAYER = self.host
+
+    def test_default_play_prefers_mac_stops_active_mpv_and_keeps_dispatched(self):
+        self.host.play([_OTHER_TRACK])
+        self.host.calls.clear()
+        dispatched = {"target": "macos", "output": "mcp_host_mac", "backend": "netease_app",
+                      "status": "dispatched", "playback_verified": False, "track": _TRACK}
+        with patch.object(self.core.MAC_PLAYER, "play", return_value=dispatched) as mac_play:
+            result = self.core.play_song({"song_id": 101, "queue_song_ids": [], "level": "standard",
+                                          "start_paused": False})
+        self.assertEqual(result, dispatched)
+        mac_play.assert_called_once()
+        self.assertEqual(self.host.calls, [("stop",)])
+        self.assertFalse(self.host.active)
+
+    def test_default_play_falls_back_to_mpv_on_mac_error_while_explicit_macos_stays_strict(self):
+        details_calls = []
+        original = self.core._fetch_song_details
+        self.core._fetch_song_details = lambda ids, **kwargs: (details_calls.append(ids) or original(ids, **kwargs))
+        with patch.object(self.core.MAC_PLAYER, "play", side_effect=PlaybackError("Could not open NetEase Music.")):
+            result = self.core.play_song({"song_id": 101})
+            strict = self.core.play_song({"target": "macos", "song_id": 101})
+        self.assertEqual(result["target"], "mcp_host")
+        self.assertEqual(result["fallback_from"], "macos")
+        self.assertIn("Could not open NetEase Music.", result["fallback_reason"])
+        self.assertEqual(result["track"]["song_id"], 101)
+        self.assertEqual(details_calls, [[101], [101]])
+        self.assertEqual(strict, {"error": "Could not open NetEase Music.", "target": "macos"})
+        self.assertEqual(len([call for call in self.host.calls if call[0] == "play"]), 1)
+
+    def test_default_play_mpv_only_options_fallback_and_pause_playing_mac(self):
+        playing_mac = {"target": "macos", "status": "playing", "track": _TRACK}
+        with (patch.object(self.core.MAC_PLAYER, "play") as mac_play,
+              patch.object(self.core.MAC_PLAYER, "state", return_value=playing_mac),
+              patch.object(self.core.MAC_PLAYER, "control") as mac_control):
+            queued = self.core.play_song({"song_id": 101, "queue_song_ids": [102]})
+            lossless = self.core.play_song({"song_id": 101, "level": "lossless"})
+            paused = self.core.play_song({"song_id": 101, "start_paused": True})
+        mac_play.assert_not_called()
+        for item in (queued, lossless, paused):
+            self.assertEqual(item["target"], "mcp_host")
+            self.assertEqual(item["fallback_from"], "macos")
+        self.assertEqual(mac_control.call_count, 2)
+        mac_control.assert_called_with("pause")
+        self.core.HOST_PLAYER = None
+        self.assertIn("error", self.core.play_song({"song_id": 101, "queue_song_ids": [102]}))
+        self.assertIn("error", self.core.play_song({"song_id": 101, "level": "lossless"}))
+        self.assertIn("error", self.core.play_song({"song_id": 101, "start_paused": True}))
+
+    def _run(self, name, params=None):
+        return self.core.TOOL_DISPATCH[name](params or {})
+
+    def test_default_controls_and_lyrics_follow_active_mpv_and_return_to_mac(self):
+        mac_idle = {"target": "macos", "status": "idle", "track": None}
+        mac_playing = {"target": "macos", "status": "playing", "track": _TRACK, "position_seconds": 23}
+        with (patch.object(self.core.MAC_PLAYER, "state", return_value=mac_playing),
+              patch.object(self.core.MAC_PLAYER, "control", return_value=mac_playing) as mac_control,
+              patch.object(self.core, "_timed_lyrics", return_value={"lines": [], "timing": None})):
+            self.assertEqual(self._run("get_playback_state")["target"], "macos")
+            self.assertEqual(self._run("pause_song")["target"], "macos")
+            self.assertEqual(self._run("get_current_lyrics")["target"], "macos")
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual(mac_control.call_args.args, ("pause",))
+
+        self.host.play([_TRACK])
+        self.host.calls.clear()
+        with (patch.object(self.core.MAC_PLAYER, "state", return_value=mac_idle),
+              patch.object(self.core.MAC_PLAYER, "control") as mac_control,
+              patch.object(self.core, "_timed_lyrics", return_value={"lines": [], "timing": None})):
+            self.assertEqual(self._run("get_playback_state")["target"], "mcp_host")
+            self.assertEqual(self._run("set_volume", {"volume": 40})["target"], "mcp_host")
+            self.assertEqual(self._run("seek_song", {"position_seconds": 15})["target"], "mcp_host")
+            self.assertEqual(self._run("set_playback_mode", {"shuffle": True, "repeat": "queue"})["target"], "mcp_host")
+            lyrics = self._run("get_current_lyrics")
+            self.assertEqual(lyrics["target"], "mcp_host")
+            self.assertEqual(lyrics["fallback_from"], "macos")
+            self.assertEqual(self._run("pause_song")["status"], "paused")
+            self.assertEqual(self._run("resume_song")["status"], "playing")
+            self.assertEqual(self._run("stop_song")["status"], "idle")
+            mac_control.assert_not_called()
+
+        self.host.play([_TRACK], start_paused=True)
+        with (patch.object(self.core.MAC_PLAYER, "state", return_value=mac_playing),
+              patch.object(self.core.MAC_PLAYER, "control", return_value={"target": "macos", "status": "paused"}) as mac_control):
+            self.assertEqual(self._run("get_playback_state")["target"], "macos")
+            self.assertEqual(self._run("pause_song")["target"], "macos")
+            mac_control.assert_called_once_with("pause")
+
+        self.host.play([_TRACK])
+        with patch.object(self.core.MAC_PLAYER, "control", return_value={"target": "macos", "status": "paused"}) as mac_control:
+            self.assertEqual(self._run("pause_song", {"target": "macos"})["target"], "macos")
+            mac_control.assert_called_once_with("pause")
+
+    @patch("sys.platform", "darwin")
+    def test_default_queue_songs_and_closed_mac_fallback_semantics(self):
+        queued = self._run("queue_songs", {"song_ids": [101, 102]})
+        self.assertEqual(queued["target"], "mcp_host")
+        self.assertEqual(queued["fallback_from"], "macos")
+        self.assertEqual(queued["queue"][0]["title"], "Fixture")
+        self.assertIn("error", self._run("queue_songs", {"target": "macos", "song_ids": [103]}))
+        self.assertEqual(len(self.host.queue), 2)
+
+        with patch.object(self.core.MAC_PLAYER, "queue_state", side_effect=PlaybackError("Open NetEase Music.")):
+            q = self._run("get_playback_queue")
+            self.assertEqual(q["target"], "mcp_host")
+            self.assertEqual(q["fallback_from"], "macos")
+            self.assertEqual(len(q["queue"]), 2)
+        with patch.object(self.core.MAC_PLAYER, "control", side_effect=PlaybackError("Open NetEase Music.")):
+            stepped = self._run("next_song")
+            self.assertEqual(stepped["target"], "mcp_host")
+            self.assertEqual(stepped["fallback_from"], "macos")
+
+        self.host.stop()
+        self.host.queue.clear()
+        with (patch.object(self.core.MAC_PLAYER, "queue_state", side_effect=PlaybackError("Open NetEase Music.")),
+              patch.object(self.core.MAC_PLAYER, "control", side_effect=PlaybackError("Open NetEase Music."))):
+            self.assertEqual(self._run("get_playback_queue"),
+                             {"target": "macos", "error": "Open NetEase Music."})
+            self.assertEqual(self._run("pause_song"),
+                             {"target": "macos", "error": "Open NetEase Music."})
+        with (patch("sys.platform", "linux"),
+              patch.object(self.core.MAC_PLAYER, "state", side_effect=PlaybackError("requires Mac"))):
+            state = self._run("get_playback_state")
+            self.assertEqual(state["target"], "mcp_host")
+            self.assertEqual(state["fallback_from"], "macos")
+
+    def test_initialize_and_schemas_default_to_mac_with_mpv_fallback(self):
+        init = self.core.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize"})["result"]
+        self.assertIn("defaults to the official NetEase Music app", init["instructions"])
+        self.assertIn("mpv (mcp_host) as automatic fallback", init["instructions"])
+        tools = {tool["name"]: tool for tool in self.core.TOOLS}
+        play_target = tools["play_song"]["inputSchema"]["properties"]["target"]
+        self.assertEqual(play_target["enum"], ["macos", "mcp_host", "ios"])
+        self.assertNotIn("default", play_target)
+        pause_target = tools["pause_song"]["inputSchema"]["properties"]["target"]
+        self.assertEqual(pause_target["enum"], ["macos", "mcp_host"])
+        self.assertNotIn("default", pause_target)

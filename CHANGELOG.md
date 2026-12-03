@@ -2,12 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [4.3.1] - 2026-12-03
 
 ### Added
 - Explicit `play_song` targets for the official NetEase app on the MCP server's
   Mac and a user-opened iPhone handoff. `get_app_playback_link` prepares the
-  iPhone link without playback permission. The default mpv target is unchanged.
+  iPhone link without playback permission.
 - Optional paused loading for mpv and explicit player backend labels.
 - App-specific Mac pause, resume, previous/next, seek, stop (pause and rewind),
   volume and playback mode commands. Only verified state changes are reported
@@ -24,6 +24,20 @@ All notable changes to this project will be documented in this file.
   account tools.
 
 ### Changed
+- `play_song` now defaults to the official NetEase Music app on the Mac. When
+  `MCP_PLAYER_ENABLED` is also set, unavailable app playback and mpv-only
+  options (`queue_song_ids`, non-standard quality, `start_paused`, or a direct
+  queue append) fall back to mpv with `fallback_from: "macos"` and a reason.
+- Follow-up playback controls that omit `target` use the Mac app by default and
+  follow an active mpv fallback session. Explicit `target: "macos"` or
+  `target: "mcp_host"` never crosses backends.
+- Playing through the Mac app stops an active mpv session, and switching back
+  from mpv to the app pauses the app when mpv-only options require a host
+  session.
+- The playback bridge defaults unspecified targets to the Mac and allows a
+  longer timeout for a cold app launch and the return trip over SSH.
+- `get_current_lyrics` reports the player that was actually used, including
+  fallback metadata, instead of echoing the request target.
 - iPhone handoff prefers the official NetEase universal link, with the
   browser song page available separately as `web_url`.
 

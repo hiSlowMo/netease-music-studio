@@ -274,8 +274,21 @@ class HostPlayer:
         if not self.active:
             return {"status": self.status, "volume": self.volume}
         state = self.backend.state()
+        self.status = state["status"]
         self._sample(self._track(), state, flush=flush)
         return state
+
+    def active_status(self):
+        with self.lock:
+            self._check_account()
+            if not self.active or self.status not in ("playing", "paused"):
+                return None
+            return self.status
+
+    def has_queue(self):
+        with self.lock:
+            self._check_account()
+            return bool(self.queue)
 
     def _neighbor(self, offset):
         target = self.cursor + offset

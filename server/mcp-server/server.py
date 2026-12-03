@@ -50,7 +50,7 @@ from qrlogin import (
 )
 from together.lyrics import lines_at, timed_lines
 
-VERSION = "4.3.0"
+VERSION = "4.3.1"
 
 # --- .env loading ---
 _DOTENV_PATH = None
@@ -1916,19 +1916,21 @@ def get_timed_lyrics(params):
 
 def get_current_lyrics(params):
     """Locate the current lyric cue from the selected player's observed playhead."""
-    state = _targeted_player_action(params, "state")
-    if "error" in state:
-        return state
-    track = state.get("track")
-    if not track or state["status"] not in ("paused", "playing"):
+    first_state = _targeted_player_action(params, "state")
+    if "error" in first_state:
+        return first_state
+    track = first_state.get("track")
+    if not track or first_state["status"] not in ("paused", "playing"):
         return {"error": "The selected player is not reporting an active song."}
     song_id = track.get("song_id")
     if not song_id:
         return {"error": "The selected player's song could not be matched to a unique NetEase song ID."}
+    resolved_target = (first_state.get("target") or params.get("target")
+                       or ("mcp_host" if first_state.get("backend") == "mpv" else "macos"))
     result = _timed_lyrics(song_id)
     if "error" in result:
         return result
-    state = _targeted_player_action(params, "state")
+    state = _targeted_player_action({"target": resolved_target}, "state")
     if "error" in state:
         return state
     if _object(state.get("track")).get("song_id") != song_id or state["status"] not in ("paused", "playing"):
@@ -1940,9 +1942,14 @@ def get_current_lyrics(params):
     before = _bounded_int(params.get("before"), 1, 0, 5)
     after = _bounded_int(params.get("after"), 3, 0, 5)
     current, word, context = lines_at(result["lines"], position_ms, before, after)
-    return {"song_id": song_id, "target": params.get("target", "mcp_host"),
-            "status": state["status"], "position_ms": position_ms,
-            "timing": result["timing"], "current_line": current, "current_word": word, "lines": context}
+    response = {"song_id": song_id, "target": resolved_target,
+                "status": state["status"], "position_ms": position_ms,
+                "timing": result["timing"], "current_line": current, "current_word": word, "lines": context}
+    if first_state.get("fallback_from"):
+        response["fallback_from"] = first_state["fallback_from"]
+        if first_state.get("fallback_reason"):
+            response["fallback_reason"] = first_state["fallback_reason"]
+    return response
 
 def search_lyrics(params):
     """Search the NetEase lyric index by keyword or phrase."""
@@ -3296,45 +3303,119 @@ def _player_action(method, *args, **kwargs):
         return {"error": "Host playback is disabled. Enable MCP_PLAYER_ENABLED on the audio host."}
     return getattr(HOST_PLAYER, method)(*args, **kwargs)
 
-_PLAYBACK_TARGETS = ("mcp_host", "macos", "ios")
+_PLAYBACK_TARGETS = ("macos", "mcp_host", "ios")
 _MAC_PLAYER_DISABLED = "Mac app playback is disabled. Set MCP_PLAYER_MAC_ENABLED=true on the Mac."
+_PLAYBACK_DISABLED = (
+    "Playback is disabled. Enable MCP_PLAYER_MAC_ENABLED on the Mac or "
+    "MCP_PLAYER_ENABLED on the audio host."
+)
+_MAC_QUEUE_READ_ONLY = "MCP can read but cannot edit the NetEase app's local playback queue."
+_MAC_SINGLE_MODE = "NetEase Music uses a single playback mode. Choose shuffle or repeat."
+_HOST_ACTIVE_FALLBACK = "mpv (mcp_host) is the active playback session."
+
+def _with_host_target(result, *, fallback_reason=None):
+    if not isinstance(result, dict):
+        return result
+    annotated = dict(result, target="mcp_host")
+    if fallback_reason:
+        annotated["fallback_from"] = "macos"
+        annotated["fallback_reason"] = fallback_reason
+    return annotated
+
+def _host_active_status():
+    return HOST_PLAYER.active_status() if HOST_PLAYER is not None else None
+
+def _host_has_queue():
+    return HOST_PLAYER.has_queue() if HOST_PLAYER is not None else False
+
+def _stop_host_if_active():
+    if _host_active_status() is not None:
+        HOST_PLAYER.stop()
+
+def _mac_is_playing():
+    if not PLAYER_MAC_ENABLED:
+        return False
+    try:
+        return MAC_PLAYER.state().get("status") == "playing"
+    except PlaybackError:
+        return False
+
+def _pause_mac_if_playing():
+    if _mac_is_playing():
+        try:
+            MAC_PLAYER.control("pause")
+        except PlaybackError:
+            pass
+
+def _run_mac_action(params, method, *args):
+    if method == "state":
+        return MAC_PLAYER.state()
+    if method == "queue_state":
+        offset = _bounded_int(params.get("offset"), 0, 0, 4000)
+        limit = _bounded_int(params.get("limit"), 30, 1, 100)
+        return MAC_PLAYER.queue_state(offset, limit)
+    if method == "pause":
+        return MAC_PLAYER.control("pause" if args[0] else "resume")
+    if method == "step":
+        return MAC_PLAYER.control("next" if args[0] == 1 else "previous")
+    if method == "seek":
+        return MAC_PLAYER.control("seek", args[0])
+    if method == "set_volume":
+        return MAC_PLAYER.control("volume", args[0])
+    if method == "stop":
+        return MAC_PLAYER.control("stop")
+    if method == "set_mode":
+        repeat, shuffle = args
+        if shuffle and repeat not in (None, "off"):
+            raise PlaybackError(_MAC_SINGLE_MODE)
+        mode = "random" if shuffle else {"song": "single", "queue": "cycle"}.get(repeat, "order")
+        return MAC_PLAYER.control("mode", mode)
+    raise PlaybackError(_MAC_QUEUE_READ_ONLY)
+
+def _can_fallback_control_to_host(method):
+    if HOST_PLAYER is None:
+        return False
+    if method in ("state", "enqueue") or sys.platform != "darwin":
+        return True
+    if method in ("queue_state", "step", "set_volume", "set_mode"):
+        return _host_has_queue()
+    return False
 
 def _targeted_player_action(params, method, *args, **kwargs):
-    target = params.get("target", "mcp_host")
-    if target not in _PLAYBACK_TARGETS:
-        return {"error": "target must be mcp_host, macos or ios"}
-    if target == "mcp_host":
-        return _player_action(method, *args, **kwargs)
-    if target == "ios":
-        return {"target": target, "error": "MCP cannot control the iPhone app. Use its own playback controls."}
+    if "target" in params:
+        target = params["target"]
+        if target not in _PLAYBACK_TARGETS:
+            return {"error": "target must be macos, mcp_host or ios"}
+        if target == "mcp_host":
+            return _with_host_target(_player_action(method, *args, **kwargs))
+        if target == "ios":
+            return {"target": target, "error": "MCP cannot control the iPhone app. Use its own playback controls."}
+        if not PLAYER_MAC_ENABLED:
+            return {"target": target, "error": _MAC_PLAYER_DISABLED}
+        try:
+            return _run_mac_action(params, method, *args)
+        except PlaybackError as exc:
+            return {"target": target, "error": str(exc)}
     if not PLAYER_MAC_ENABLED:
-        return {"target": target, "error": _MAC_PLAYER_DISABLED}
+        if HOST_PLAYER is None:
+            return {"error": _PLAYBACK_DISABLED}
+        return _with_host_target(_player_action(method, *args, **kwargs))
+    if method == "enqueue":
+        if HOST_PLAYER is not None:
+            return _with_host_target(_player_action(method, *args, **kwargs),
+                                     fallback_reason=_MAC_QUEUE_READ_ONLY)
+        return {"target": "macos", "error": _MAC_QUEUE_READ_ONLY}
+    host_status = _host_active_status()
+    if host_status == "playing" or (host_status is not None and not _mac_is_playing()):
+        return _with_host_target(_player_action(method, *args, **kwargs),
+                                 fallback_reason=_HOST_ACTIVE_FALLBACK)
     try:
-        if method == "state":
-            return MAC_PLAYER.state()
-        if method == "queue_state":
-            offset = _bounded_int(params.get("offset"), 0, 0, 4000)
-            limit = _bounded_int(params.get("limit"), 30, 1, 100)
-            return MAC_PLAYER.queue_state(offset, limit)
-        if method == "pause":
-            return MAC_PLAYER.control("pause" if args[0] else "resume")
-        if method == "step":
-            return MAC_PLAYER.control("next" if args[0] == 1 else "previous")
-        if method == "seek":
-            return MAC_PLAYER.control("seek", args[0])
-        if method == "set_volume":
-            return MAC_PLAYER.control("volume", args[0])
-        if method == "stop":
-            return MAC_PLAYER.control("stop")
-        if method == "set_mode":
-            repeat, shuffle = args
-            if shuffle and repeat not in (None, "off"):
-                return {"target": target, "error": "NetEase Music uses a single playback mode. Choose shuffle or repeat."}
-            mode = "random" if shuffle else {"song": "single", "queue": "cycle"}.get(repeat, "order")
-            return MAC_PLAYER.control("mode", mode)
-        return {"target": target, "error": "MCP can read but cannot edit the NetEase app's local playback queue."}
+        return _run_mac_action(params, method, *args)
     except PlaybackError as exc:
-        return {"target": target, "error": str(exc)}
+        if _can_fallback_control_to_host(method):
+            return _with_host_target(_player_action(method, *args, **kwargs),
+                                     fallback_reason=str(exc))
+        return {"target": "macos", "error": str(exc)}
 
 def _player_tracks(value, level):
     ids = _id_array(value)
@@ -3383,15 +3464,25 @@ def get_app_playback_link(params):
                     "the user can copy url into iPhone Notes, long-press it, and choose NetEase Music if offered. "
                     "A tap is required; MCP has not started or verified playback."}
 
+def _play_on_host(tracks, *, generation, start_paused, fallback_reason=None):
+    owner = _verified_playback_uid() if PLAYER_LOG_HISTORY else None
+    result = _player_action("play", tracks, owner=owner, expected_generation=generation,
+                            start_paused=start_paused)
+    return _with_host_target(result, fallback_reason=fallback_reason)
+
 def play_song(params):
-    """Play through mpv or hand off to an explicitly selected NetEase app."""
-    target = params.get("target", "mcp_host")
-    if target not in _PLAYBACK_TARGETS:
-        return {"error": "target must be mcp_host, macos or ios"}
+    """Play in the NetEase Mac app by default, with mpv as fallback, or route to an explicit target."""
+    explicit = "target" in params
+    if explicit:
+        target = params["target"]
+        if target not in _PLAYBACK_TARGETS:
+            return {"error": "target must be macos, mcp_host or ios"}
+    else:
+        target = "macos"
     start_paused = params.get("start_paused", False)
     if type(start_paused) is not bool:
         return {"error": "start_paused must be a boolean"}
-    if target != "mcp_host":
+    if explicit and target != "mcp_host":
         if start_paused:
             return {"error": "start_paused is only supported by the mcp_host target."}
         if params.get("queue_song_ids", []) != [] or params.get("level", "standard") != "standard":
@@ -3408,8 +3499,25 @@ def play_song(params):
             return MAC_PLAYER.play(track)
         except PlaybackError as exc:
             return {"error": str(exc), "target": "macos"}
-    if HOST_PLAYER is None:
-        return _player_action("play")
+    if explicit and target == "mcp_host":
+        if HOST_PLAYER is None:
+            return _with_host_target(_player_action("play"))
+        generation = _account_cache_generation()
+        level = params.get("level", "standard")
+        if level not in AUDIO_LEVELS:
+            return {"error": f"level must be one of: {', '.join(AUDIO_LEVELS)}"}
+        pending = _player_tracks(params.get("queue_song_ids", []), level)
+        if pending is None:
+            return {"error": "queue_song_ids must be an array of up to 100 positive song IDs"}
+        track, error = _resolve_playback_track(params)
+        if error:
+            return error
+        track["level"] = level
+        tracks = [track, *pending]
+        _fill_playback_tracks(tracks)
+        return _play_on_host(tracks, generation=generation, start_paused=start_paused)
+    if not PLAYER_MAC_ENABLED and HOST_PLAYER is None:
+        return {"error": _PLAYBACK_DISABLED}
     generation = _account_cache_generation()
     level = params.get("level", "standard")
     if level not in AUDIO_LEVELS:
@@ -3417,15 +3525,38 @@ def play_song(params):
     pending = _player_tracks(params.get("queue_song_ids", []), level)
     if pending is None:
         return {"error": "queue_song_ids must be an array of up to 100 positive song IDs"}
+    mpv_only_reason = None
+    if start_paused:
+        mpv_only_reason = "start_paused is only supported by the mcp_host target."
+    elif pending or level != "standard":
+        mpv_only_reason = "Queue and quality settings are only supported by the mcp_host target."
+    if mpv_only_reason and HOST_PLAYER is None:
+        return {"error": mpv_only_reason}
     track, error = _resolve_playback_track(params)
     if error:
         return error
+    if PLAYER_MAC_ENABLED and not mpv_only_reason:
+        _fill_playback_tracks([track])
+        try:
+            result = MAC_PLAYER.play(track)
+        except PlaybackError as exc:
+            if HOST_PLAYER is None:
+                return {"error": str(exc), "target": "macos"}
+            track["level"] = level
+            return _play_on_host([track], generation=generation, start_paused=False,
+                                 fallback_reason=str(exc))
+        _stop_host_if_active()
+        return result
     track["level"] = level
     tracks = [track, *pending]
     _fill_playback_tracks(tracks)
-    owner = _verified_playback_uid() if PLAYER_LOG_HISTORY else None
-    return _player_action("play", tracks, owner=owner, expected_generation=generation,
-                          start_paused=start_paused)
+    result = _play_on_host(
+        tracks, generation=generation, start_paused=start_paused,
+        fallback_reason=mpv_only_reason if PLAYER_MAC_ENABLED else None,
+    )
+    if PLAYER_MAC_ENABLED and not start_paused and "error" not in result:
+        _pause_mac_if_playing()
+    return result
 
 def queue_songs(params):
     """Append tracks to the mpv queue without interrupting playback."""
@@ -3436,7 +3567,7 @@ def queue_songs(params):
     tracks = _player_tracks(params.get("song_ids"), level)
     if not tracks:
         return {"error": "song_ids must be an array of 1 to 100 positive song IDs"}
-    host_available = params.get("target", "mcp_host") == "mcp_host" and HOST_PLAYER is not None
+    host_available = HOST_PLAYER is not None and ("target" not in params or params["target"] == "mcp_host")
     if host_available:
         _fill_playback_tracks(tracks)
     owner = _verified_playback_uid() if host_available and PLAYER_LOG_HISTORY else None
@@ -3483,9 +3614,12 @@ def _tool_spec(name, description, properties=None, required=(), *, read_only=Fal
 
 _PLAYER_QUALITY = {"type": "string", "enum": list(AUDIO_LEVELS), "default": "standard"}
 _PLAYER_IDS = {"type": "array", "items": {"type": "integer", "minimum": 1}, "maxItems": 100}
-_PLAYER_CONTROL_TARGET = {"type": "string", "enum": ["mcp_host", "macos"], "default": "mcp_host",
-                          "description": "Use the target from the same playback request. macos controls the "
-                                         "NetEase app on the local or paired Mac; mcp_host controls mpv."}
+_PLAYER_CONTROL_TARGET = {
+    "type": "string", "enum": ["macos", "mcp_host"],
+    "description": "Optional. Omit to control the Mac NetEase app by default or automatically follow "
+                   "an active mpv fallback session. Pass macos to require the Mac app without fallback, "
+                   "or mcp_host to target mpv.",
+}
 _PLAYER_CONTROL_INPUT = {"target": _PLAYER_CONTROL_TARGET}
 _PLAYBACK_TRACK_INPUT = {
     "song_id": {"type": "integer", "minimum": 1},
@@ -3523,18 +3657,21 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Artist name or keyword"}, "limit": {"type": "integer", "description": "Max results (1-20, default 5)"}}, "required": ["query"]}},
     {"name": "play_music", "description": "Search and play a song. Returns the top match with playback link.",
      "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Song name or artist"}}, "required": ["query"]}},
-    _tool_spec("play_song", "Provide one song ID or search query. Default mcp_host plays via mpv and "
-               "replaces its queue. Choose macos only when asked to play in the NetEase app on the "
-               "local or paired Mac. For iPhone, prefer the read-only get_app_playback_link tool "
-               "for the tappable app card. The ios target returns links without the card. Queue, quality and paused loading "
-               "are mpv-only. Use track.cover_url for the official cover; keep the same target for follow-up controls.", {
+    _tool_spec("play_song", "Provide one song ID or search query. By default (when target is omitted), plays in "
+               "the official NetEase Music app on the local or paired Mac, and automatically falls back to mpv "
+               "(mcp_host) if the Mac app is unavailable or when mpv-only options (queue_song_ids, non-standard "
+               "level, or start_paused) are used. Pass target=macos only to require the Mac app without fallback, "
+               "target=mcp_host to force mpv, or target=ios for links without the card. For iPhone, prefer the "
+               "read-only get_app_playback_link tool for the tappable app card. Use track.cover_url for the "
+               "official cover; omit target on follow-up controls to follow the active player automatically.", {
                    **_PLAYBACK_TRACK_INPUT, "level": _PLAYER_QUALITY,
                    "queue_song_ids": _PLAYER_IDS,
                    "start_paused": {"type": "boolean", "default": False,
-                                    "description": "Load in mpv without starting audio"},
-                   "target": {"type": "string", "enum": list(_PLAYBACK_TARGETS), "default": "mcp_host",
-                              "description": "mcp_host: mpv; macos: official app on the local or paired Mac; "
-                                             "ios: return an app-opening link for the user's iPhone"},
+                                    "description": "Load in mpv without starting audio (triggers mpv fallback if target is omitted)"},
+                   "target": {"type": "string", "enum": list(_PLAYBACK_TARGETS),
+                              "description": "Optional. Omit for default Mac NetEase app with automatic mpv fallback; "
+                                             "macos: strictly require the official Mac app without fallback; "
+                                             "mcp_host: force mpv; ios: return an app-opening link for the user's iPhone"},
                }),
     {
         **_tool_spec("get_app_playback_link", "Render a NetEase Music song card with a user-tapped iPhone app "
@@ -3548,33 +3685,34 @@ TOOLS = [
         "outputSchema": HANDOFF_OUTPUT_SCHEMA,
         "_meta": WIDGET_TOOL_META,
     },
-    _tool_spec("pause_song", "Pause the selected player. Keep target=macos for NetEase app playback.",
+    _tool_spec("pause_song", "Pause the active player (Mac NetEase app by default, or active mpv fallback).",
                _PLAYER_CONTROL_INPUT),
-    _tool_spec("resume_song", "Resume the selected player. Keep target=macos for NetEase app playback.",
+    _tool_spec("resume_song", "Resume the active player (Mac NetEase app by default, or active mpv fallback).",
                _PLAYER_CONTROL_INPUT),
-    _tool_spec("next_song", "Play the next song in the selected player and return the track and its cover.",
+    _tool_spec("next_song", "Play the next song in the active player and return the track and its cover.",
                _PLAYER_CONTROL_INPUT),
-    _tool_spec("previous_song", "Play the previous song in the selected player and return the track and its cover.",
+    _tool_spec("previous_song", "Play the previous song in the active player and return the track and its cover.",
                _PLAYER_CONTROL_INPUT),
-    _tool_spec("stop_song", "Stop mpv or pause and rewind the current song in the NetEase app.",
+    _tool_spec("stop_song", "Pause and rewind the current song in the Mac NetEase app (default) or stop mpv.",
                _PLAYER_CONTROL_INPUT),
-    _tool_spec("seek_song", "Seek within the selected player's current song.",
+    _tool_spec("seek_song", "Seek within the active player's current song.",
                {**_PLAYER_CONTROL_INPUT, "position_seconds": {"type": "number", "minimum": 0}}, ("position_seconds",)),
-    _tool_spec("set_volume", "Set the selected player's volume, not the system volume. Mac reports dispatch only.",
+    _tool_spec("set_volume", "Set the active player's volume, not the system volume. Mac reports dispatch only.",
                {**_PLAYER_CONTROL_INPUT, "volume": {"type": "number", "minimum": 0, "maximum": 100}}, ("volume",)),
-    _tool_spec("get_playback_state", "Read the selected player's observed state, song, cover and playhead.",
+    _tool_spec("get_playback_state", "Read the active player's observed state, song, cover and playhead "
+               "(Mac NetEase app by default, or active mpv fallback).",
                _PLAYER_CONTROL_INPUT, read_only=True),
-    _tool_spec("get_playback_queue", "Read mpv's playback order or the Mac app's queue snapshot in display order. "
-               "offset and limit page the Mac snapshot.", {
+    _tool_spec("get_playback_queue", "Read the Mac app's queue snapshot in display order (default) or mpv's "
+               "playback order when mpv is active/selected. offset and limit page the Mac snapshot.", {
                    **_PLAYER_CONTROL_INPUT, "offset": {"type": "integer", "minimum": 0},
                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
                }, read_only=True),
-    _tool_spec("queue_songs", "Append songs to mpv without interrupting or starting playback. Mac app is read-only "
-               "for queue editing.", {
+    _tool_spec("queue_songs", "Append songs to mpv without interrupting or starting playback. When target is omitted, "
+               "automatically falls back to mpv since the Mac app's queue is read-only; explicit target=macos is rejected.", {
                    **_PLAYER_CONTROL_INPUT, "song_ids": dict(_PLAYER_IDS, minItems=1), "level": _PLAYER_QUALITY,
                }, ("song_ids",)),
-    _tool_spec("set_playback_mode", "Update shuffle and repeat. The Mac app supports one mode at a time and "
-               "reports dispatch only.", {
+    _tool_spec("set_playback_mode", "Update shuffle and repeat. The Mac app (default) supports one mode at a time "
+               "and reports dispatch only; mpv supports both simultaneously.", {
         **_PLAYER_CONTROL_INPUT,
         "shuffle": {"type": "boolean"}, "repeat": {"type": "string", "enum": ["off", "song", "queue"]},
     }),
@@ -3886,7 +4024,7 @@ def call_tool(name, arguments, auth=None):
         try:
             return REMOTE_PLAYBACK.call(name, arguments)
         except BridgeError as error:
-            payload = {"target": arguments.get("target", "mcp_host"), "playback_host": "paired_mac",
+            payload = {"target": arguments.get("target", "macos"), "playback_host": "paired_mac",
                        "error": str(error)}
             return {"isError": True, "content": [{"type": "text", "text": json.dumps(payload)}]}
     try:
@@ -3919,18 +4057,22 @@ def handle_rpc(message, auth=None):
     if not isinstance(params, dict):
         return _rpc_error(req_id, -32602, "params must be an object")
     if method == "initialize":
-        mac_target = ("the paired Mac. Mac and mpv playback require that Mac to be online and connected. "
-                      if REMOTE_PLAYBACK is not None else "the Mac running this server. ")
+        mac_target = ("the paired Mac (Mac app and mpv fallback require that Mac to be online and connected) "
+                      if REMOTE_PLAYBACK is not None else "the Mac running this server ")
         result = {"protocolVersion": negotiate_version(params.get("protocolVersion")),
                   "capabilities": {"tools": {"listChanged": False}, "resources": {}},
                   "serverInfo": {"name": "netease-music-studio", "version": VERSION},
                   "instructions": (
                       "Read the user's NetEase Cloud Music account: playlists, listening history, "
                       "liked songs, Private Radar, recommendations, lyrics and playable URLs. "
-                      "Use play_song with target macos when asked for the official NetEase app on "
-                      + mac_target + "Keep target macos on follow-up controls and status "
-                      "queries after selecting that app in this conversation (including 'pause' or 'next'). "
-                      "Use mcp_host for mpv. For either player, use track.cover_url to show official "
+                      "Playback defaults to the official NetEase Music app on " + mac_target +
+                      "with mpv (mcp_host) as automatic fallback when the Mac app is unavailable or "
+                      "when mpv-only options (queue_song_ids, non-standard level, start_paused, "
+                      "queue_songs) are used. Omit target on play_song and follow-up controls "
+                      "(pause, resume, next, seek, volume, state, lyrics) so MCP uses the Mac app "
+                      "first and automatically follows mpv if fallback is active; pass explicit "
+                      "target=macos only to require the Mac app without fallback, or target=mcp_host "
+                      "to force mpv. For either player, use track.cover_url to show official "
                       "artwork when available instead of searching for an image. Do not report a command "
                       "as confirmed when its status is dispatched. "
                       "For the user's iPhone, call get_app_playback_link for the plugin's inline card. "

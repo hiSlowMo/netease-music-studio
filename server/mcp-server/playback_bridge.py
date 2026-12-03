@@ -35,7 +35,7 @@ def bridge_token(path):
 
 def is_playback_call(name, arguments):
     return (isinstance(name, str) and name in PLAYBACK_TOOLS and isinstance(arguments, dict)
-            and arguments.get("target", "mcp_host") in ("macos", "mcp_host"))
+            and arguments.get("target", "macos") in ("macos", "mcp_host"))
 
 
 def _post(port, path, token, payload, timeout):
@@ -83,7 +83,7 @@ class PlaybackBridge:
     def call(self, name, arguments):
         if not is_playback_call(name, arguments):
             raise BridgeError("Only Mac and mpv playback can use the private bridge.")
-        result = _post(self.port, _BRIDGE_PATH, self.token, {"name": name, "arguments": arguments}, timeout=12)
+        result = _post(self.port, _BRIDGE_PATH, self.token, {"name": name, "arguments": arguments}, timeout=20)
         payload = dict(_unpack_result(result), playback_host="paired_mac")
         result["content"][0]["text"] = json.dumps(payload, ensure_ascii=False)
         if "structuredContent" in result:
@@ -96,7 +96,7 @@ def relay_server(port, token, mcp_port, mcp_token):
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def setup(self):
-            self.request.settimeout(10)
+            self.request.settimeout(20)
             super().setup()
 
         def log_message(self, *args):
@@ -135,7 +135,7 @@ def relay_server(port, token, mcp_port, mcp_token):
                 return self._respond(403, {"error": "Only Mac and mpv playback tools may use this bridge."})
             try:
                 answer = _post(mcp_port, "/mcp", mcp_token, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                               "params": {"name": request["name"], "arguments": request["arguments"]}}, timeout=10)
+                               "params": {"name": request["name"], "arguments": request["arguments"]}}, timeout=18)
                 result = answer.get("result")
                 _unpack_result(result)
             except BridgeError:
