@@ -2,6 +2,145 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.0.1] - 2026-12-04
+
+### Fixed
+- **P0 Listening Evidence Confidence Semantics**: Replaced misleading `match_confidence: 1.0` on `"unheard"` tracks with `match_confidence: null`, bounded `negative_match_confidence` (`<= 0.92`, reflecting `external_players_visible: false` and actual `search_coverage`), `searched_sources`, and `unresolved_match_candidates` (surfacing same-title different-artist collisions transparently without falsely marking them heard); wired real `by_isrc` indexing.
+- **Version Tag Misclassification**: Fixed `(Album Version)` / `(Single Version)` / `完整版` being tagged as `"edit"` — studio album cuts now stay `"studio"` while `Radio Edit` / `Single Edit` / `Short Edit` remain `"edit"`.
+- **Feature Trust Tiers & Perceptual Acoustic Slots**: Added explicit `trust_tier` (`high` / `medium_high` / `medium` / `low` / `unverified`) to every `music_features` provenance field and reserved honest `null` perceptual slots (`perceived_loudness`, `arrangement_density`, `dynamic_range`, `timbral_intensity`) decoupled from tag-inferred `energy` and BPM.
+- **6-State Exposure Fatigue & Repeat Breakdown**: Differentiated fatigue across `unrated`, `audited/okay`, `liked`, and `disliked/skipped` states; added 4-state `repeat_exposure_breakdown`, explicit `hit_rate` vs `hit_rate_of_all_explicit` denominator definitions, and controlled 4-arm experiment evaluation (`evaluate_four_arm_experiment` + `rec_experiment_arms` table) with automatic `insufficient_samples` flagging.
+- **Token Budget & MCP Metadata Accuracy**: Slimmed `compact` (Stage-1 triage) and `standard` payloads + compact JSON serialization in `call_tool`, added `recommendation_batch_id` lookup to `get_candidate_evidence` and `get_candidate_relations`, set truthful `readOnlyHint: false` on `recommend_music` (while keeping it allowed under `netease.read` and all 7 query tools `readOnlyHint: true`), and enforced `Cache-Control: no-store` on `/mcp` responses.
+
+## [5.0.0] - 2026-12-04
+
+### Added
+- **LLM-Oriented Music Recommendation Decision Infrastructure (`adaptive-mmr-bandit-v4.0`)**: Upgrades MCP from a black-box recommender into a transparent evidence & ledger engine designed for cloud LLM co-reasoning (`ChatGPT`, `Gemini`, `Claude`, `Muse`, `Dot`).
+- **Structured `candidate_evidence` Chain** (`server/mcp-server/music_evidence.py`, `recommender.py`):
+  - Unified `song` entity (`canonical_id`, `duration_ms`, `aliases`, `version_tag`, `origin_song_id`, alternate `versions`, honest `isrc: null` when NetEase omits ISRC).
+  - Per-channel `retrieval_evidence` (`channel`, 1-indexed `rank`, `raw_score`, `channel_confidence`, `source_song_id/title`, real `source_playlist_id/name` from `_category_songs` and Private Radar, `relation`, `co_occurrence_count`) plus `inclusion_reason` and `filter_rerank_notes`.
+  - Explainable 8-state `listening_evidence` (`exact_id`, `isrc_match`, `canonical_match`, `title_artist_match`, `version_match`, `probable_match`, `unheard`, `unknown`) with owned-playlist membership details and version consistency flags — never treating title-only coincidence across different artists as heard.
+  - Provenance-tagged `music_features` (`{value, source, confidence, updated_at}`) separating provider fields (`netease_wiki` BPM/genre/mood/language) from transparent low-confidence heuristic inferences (`inferred_from_tags*`) and honest `null` (`loudness`, missing attributes) — never fabricating DSP measurements.
+  - Real `preference_evidence` (bandit affinities across song/artist/style/mood/tag/channel/language/decade), `exposure_history`, and pre/post-MMR `ranking` audit.
+- **Full 6-Stage Exposure & Feedback Audit Ledger** (`music_state.py`):
+  - Unique `request_id`, `recommendation_batch_id`, and per-item `impression_id` persisted via additive, rollback-safe SQLite tables (`rec_batches`, `rec_exposure_events`, `song_entities`, `listening_sessions`) and nullable audit columns on `rec_feedback` (`request_id`, `impression_id`, `source_agent`, `source_channel`, `event_origin`).
+  - Explicit 6-stage lifecycle (`candidate → generated → delivered → impression → played → feedback`), historical feedback correction/deletion (`correct_feedback_id` + deterministic `rebuild_bandit`), and strict guards ensuring playlist rotation/removal and unplayed exposures never generate negative preference feedback.
+- **Session-Level Listening Analysis & Candidate Musical Relations**:
+  - `analyze_listening_sessions` merges local measured playback (`actual_play_duration`, `completion_ratio`, `skip_status`) with NetEase recent snapshots (`actual_play_duration: null`, `skip_status: "unknown"`), detects in-session style shifts, and outputs conservative confidence-calibrated context labels.
+  - `compute_candidate_relations` computes Top-K (default 3) or full-matrix pairwise relations (`same_artist`, `same_album`, `same_genre`, `same_subgenre`, `similar_mood`, `similar_features`, `similar_song_link`, `recording_version`), `intra_list_diversity`, `genre_clusters`, `repeated_artists`, and `bridge_candidates`.
+- **Layered `recommend_music` API & 7 New Read-Only MCP Tools (`76 → 83` core tools)**:
+  - `recommend_music` adds `evidence_level` (`compact | standard | verbose`), `include_session_context`, `include_relations`, `include_exposure_history`, `styles`, `tempo_range`, `exclude_recent_exposures`, `source_agent`, `strategy_variant` (`mcp_raw | llm_reranked | llm_curated`), and concise `decision_context` brief.
+  - Added 7 read-only on-demand tools: `get_candidate_evidence`, `get_listening_evidence`, `get_recommendation_history`, `get_feedback_history`, `get_listening_sessions`, `get_candidate_relations`, `get_user_taste_profile`.
+- **Offline Evaluation & Experiment Comparison Framework** (`server/mcp-server/music_eval.py`):
+  - Computes all 11 metrics (`precision_at_10`, `ndcg_at_10`, `recall_at_k`, `novelty`, `catalog_coverage`, `intra_list_diversity`, `duplicate_rate`, `repeat_exposure_rate`, `negative_feedback_rate`, `skip_rate`, `save_rate`), separates explicit vs implicit outcomes, compares `mcp_raw` / `llm_reranked` / `llm_curated`, and provides deterministic A/B regression comparison.
+
+## [4.5.1] - 2026-12-04
+
+### Fixed
+- **Owned-Playlist Heard Coverage (`adaptive-mmr-bandit-v3.1`)**: Parallel-loads and caches track IDs and canonical `(title, artist)` work keys across all owned non-liked playlists (invalidated automatically on playlist edits), so songs already sitting in personal curated playlists (e.g. `The Get Up Kids - Better Half`) are never falsely recommended as unheard.
+- **Non-Music Functional Audio Gate**: Filters out sleep brainwaves (`432 Hz`, `Alpha/Theta/Delta Waves`, `Binaural`), white noise / ASMR / meditation soundscapes, study-room background loops, and spoken-word podcasts across both playlist titles and all recall channels (with automatic fallback from `"安静"` to `"治愈"`/`"夜晚"` when sleep/study noise dominates).
+- **Seed-Driven Contextual Isolation & Overnight Rotation**: When explicit `seed_song_ids` are supplied, expands recall via 2-hop `similar` neighbors + seed-artist sibling works + related albums while attenuating static global `daily`/`private_radar`/`personal_fm` feeds (`0.52×`) so different seed runs no longer share a static background pool; extended primary daily-rotation fatigue to a full 36h window (`0.95 -> 6.8`) and strengthened soft pool rotation (`0.55 × shown`).
+- **Strict Context-Aware `verified` Calibration**: Disqualifies mood-conflicting tracks (e.g. loud rap in `"安静"` mode) and unaligned generic `daily`+`private_radar` tracks from `verified`, requiring familiar/learned artists, cross-paradigm corroboration, or specific sub-style evidence rather than broad macro-family matches.
+
+## [4.5.0] - 2026-12-04
+
+### Added
+- **Canonical Work-Entity & Version Deduplication (`adaptive-mmr-bandit-v3.0`)**: Normalizes track titles and artist names (Unicode NFKC, accent folding, edition/Remaster/Live/feat stripping) across liked/recent/all-time/weekly heard history so cross-ID re-issues (e.g. `Locked Out` alternate catalog IDs) are caught as already heard, instrumental/karaoke (`伴奏`/`Instrumental`/`Off Vocal`) variants are dropped unless requested, and studio originals win over Live/Remaster duplicates.
+- **Stratified 4-Layer Taste Profile & Multi-Language Coverage**: Expands `profile` sampling from 5 seeds to ~30 diverse tracks across `explicit_positive` (1.5×), `recent` (1.2×), `liked` (0.8×), and `all_time` (0.5×) layers plus a separate `negative_profile`, and automatically ensures major languages in the user's weighted profile (or `languages` steering) receive taste-aligned seed recall.
+- **Discovery Category Cooldown & Multi-Direction Wildcards**: Persists category exploration history in `rec_category_cooldown` with 3-day decay so wildcards rotate across 17 verified NetEase genres instead of repeating one category, and pulls 2 distinct genres when `wildcard_slots >= 2`.
+- **Balanced MMR `candidate_pool` & Soft Cross-Run Pool Rotation**: Applies artist, canonical work-key, style-family, and wildcard caps to `candidate_pool`, and tracks pool exposures (`exposure_kind='pool'`) separately from primary deliveries for gentle rotation without contaminating taste or conversion stats.
+- **Calibrated Scoring, Quality Floor, Idempotency & Offline Evaluation**: Smoothly bounds `learned_affinity` via `tanh`, adds per-item `quality_score` (0–1) and `confidence` (`high`/`medium`/`low`), avoids padding slots with severely low-quality fillers (`filtered.below_quality_floor`), adds `batch_id`/`idempotency_key` + 24h deduplication & same-day rating revision, adds replayable `rebuild_bandit` / `purge_legacy_playlist_removals`, and surfaces `quality_metrics` + chronological prequential `offline_eval` (`pairwise_auc`) inside `get_taste_memory`.
+
+### Fixed
+- **P0 Feedback Semantics Pollution**: Removed the implicit `dislike` hook from `remove_from_playlist` so playlist cleanup and daily playlist rotation never poison user taste memory or overwrite positive ratings.
+- **Noisy Encyclopedia Style Damping**: Dampened auto-inferred single-song wiki `style` (0.45×) and `mood` (0.55×) attribution relative to explicitly stated user/LLM dimensions so occasional NetEase mistagging cannot hijack bandit preferences.
+
+## [4.4.3] - 2026-12-03
+
+### Added
+- `recommend_music(track_impressions=false)` option for agent testing and multi-pass candidate generation without incrementing `rec_impressions` fatigue counters.
+- Dedicated `impression` (aliases `shown`, `delivered`) and `audition` (aliases `preview`, `trial`) actions in `record_recommendation_feedback`, cleanly separating candidate generation, delivered user exposure, neutral trial listens (`converted=2`, `weight=0`), and genuine taste conversion.
+- Optional `endorse` (default `false`) and `track_impressions` (default `true`) flags on `save_recommendations`, plus an actionable diagnostic warning when a `seed_song_id` resolves to an unlinked NetEase cloud/removed track stub (`t=1`, `name=null`).
+
+### Fixed
+- Raised progressive fatigue escalation for repeatedly exposed unconverted tracks (`shown_count >= 3`, up to `-6.5` within 6h and `-4.8` within 3d) so high-affinity `verified` picks rotate cleanly instead of saturating around `-2.2`.
+- Switched `play_song`'s implicit hook from premature positive `+0.5` (`play`, `converted=1`) to neutral `audition` (`converted=2`, `weight=0`), keeping single previews eligible for later `<20s` skip or `>=90s`/replay conversion detection.
+- Changed `save_recommendations` default post-save hook from premature `+0.6` (`save`) to deduped neutral delivery exposure (`impression`), preventing untested curated playlists from inflating taste weights.
+
+## [4.4.2] - 2026-12-03
+
+### Added
+- `update_playlist_privacy` write tool to switch owned playlists between public
+  (`privacy=0` / `public=true`) and private (`privacy=10` / `public=false`) via
+  eapi `/api/playlist/update/privacy` with weapi fallback.
+- Visibility labels (`[private]` / `[public]`) in `list_my_playlists`.
+
+### Fixed
+- `delete_playlist` now falls back to eapi `/api/playlist/remove` when weapi is
+  rejected, blocks deleting the built-in Liked Songs playlist, and explains
+  using `subscribe_playlist(subscribe=False)` for collected playlists.
+- Fixed 3-tier recommendation classification (`verified` / `adjacent` /
+  `wildcard`) so missing seed metadata never collapses `similar` tracks into
+  `wildcard` and `adjacent` is actively populated; enforced both floor and
+  ceiling on `wildcard_slots` in MMR reranking.
+- Capped and filtered implicit mood/wildcard category recall (e.g. `"安静"`) to
+  prevent Classical piano playlists (Bach/Mozart/Glenn Gould) from flooding
+  recommendations when the user does not listen to Classical.
+- Strengthened negative tag and style learning with asymmetric loss aversion,
+  style-family matching, semantic Chinese tag expansion, and pre-1985 era
+  down-ranking when retro/mature tags are negatively rated.
+
+## [4.4.1] - 2026-12-03
+
+### Added
+- Batch structured feedback (`items: [...]`), 1-5 numeric `rating` / tier aliases,
+  quantified `reason_tags` (learned as a dedicated bandit dimension), and granular
+  `scope` (`song` / `vibe` / `full`) on `record_recommendation_feedback`.
+- Optional write-gated inline `feedback` array on `recommend_music` so callers
+  can submit ratings and fetch the next adapted batch in a single round-trip.
+- Explicit 3-tier portfolio allocation (`verified`, `adjacent`, `wildcard`) with
+  configurable `wildcard_slots` (default 1-2 out-of-circle picks even in
+  `balanced` mode) and `portfolio_mix` reporting.
+- Automatic negative implicit learning when removing previously recommended
+  tracks via `remove_from_playlist`, plus chronic-ignore decay.
+- Support for `MCP-Protocol-Version: 2026-07-28` on Streamable HTTP requests.
+
+### Fixed
+- Single audition plays in `recent_plays` are now recorded as neutral `audited`
+  impressions instead of inflating positive bandit rewards (`alpha`), preventing
+  disliked tracks the user merely listened to once from reinforcing themselves.
+- Automated playlist builds (`build_music_playlist` / scheduled `discover`) no
+  longer self-reward un-auditioned tracks as explicit saves.
+- Automatic SQLite schema migration adds new structured feedback columns to
+  existing `music-agent.sqlite` databases without data loss.
+
+## [4.4.0] - 2026-12-03
+
+### Added
+- Spotify-inspired, self-evolving recommendation engine (`recommender.py`,
+  `adaptive-mmr-bandit-v2`) with 7 recall channels: multi-seed similar songs,
+  daily recommendations, Private Radar, Personal FM, category/mood playlists,
+  deep-cut related-artist albums, and caller-supplied `llm_candidates`.
+- LLM co-reasoning protocol on `recommend_music`: accepts steering parameters
+  (`mode: familiar|balanced|explore`, `novelty`, `seed_song_ids`, `moods`,
+  `languages`, `decades`, `tempo`, `focus_artists`, `avoid_artists`,
+  `llm_candidates`, `candidate_pool_size`) and returns scored `candidate_pool`,
+  `score_breakdown`, short-term vs long-term `taste_snapshot`,
+  `learned_preferences`, and `co_reasoning_guide` so ChatGPT, Gemini, Muse,
+  and other MCP clients can apply their own musical reasoning.
+- Persistent time-decayed Beta-Bernoulli bandit & taste memory in SQLite
+  (`music_state.py`), with new MCP tools `record_recommendation_feedback`
+  (write-gated) and `get_taste_memory` (read-only), plus automatic implicit
+  learning on likes, saves, recommended plays, impression conversions, and
+  early local skips.
+
+### Changed
+- Replaced static `max(score)` and ascending `song_id` tie-breaking with
+  diminishing-returns multi-source co-occurrence fusion, candidate encyclopedia
+  feature matching, impression-fatigue rotation, daily rotating tie-breaking,
+  and greedy MMR diversity reranking to prevent artist and album clumping.
+- Extended `discover` workflow options to accept `familiar` mode, `novelty`,
+  `moods`, `languages`, `decades`, `tempo`, `focus_artists`, and `avoid_artists`.
+
 ## [4.3.1] - 2026-12-03
 
 ### Added

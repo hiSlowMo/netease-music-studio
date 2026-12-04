@@ -378,7 +378,7 @@ class RecommendationTest(unittest.TestCase):
         self.s.netease_eapi = metadata
         result = self.s.recommend_music({})
         self.assertIn({"id": 12, "name": "?", "artists": "?", "source": "liked"}, result["seeds"])
-        self.assertEqual(result["profile"]["styles"], {"爵士": 3})
+        self.assertEqual(result["profile"]["styles"], {"爵士": 4})
         self.assertEqual(result["profile"]["tempo_bpm"]["median"], 98)
         self.assertTrue(any("红心歌曲" in item["reason"] for item in result["recommendations"]))
 

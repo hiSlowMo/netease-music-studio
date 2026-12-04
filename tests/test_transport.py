@@ -112,6 +112,7 @@ class TransportTest(unittest.TestCase):
         finally:
             conn.close()
         self.assertEqual(self.rpc('ping', headers={'MCP-Protocol-Version': '1999-01-01'})[0], 400)
+        self.assertEqual(self.rpc('ping', headers={'MCP-Protocol-Version': '2026-07-28'})[0], 200)
 
     def test_empty_list_params_and_arguments_are_rejected(self):
         status, _, body = self.request('POST', '/mcp', {

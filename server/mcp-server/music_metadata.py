@@ -53,7 +53,7 @@ class SongMetadata:
     def __init__(self):
         self.cache = {}
         self.lock = threading.Lock()
-        self.slots = threading.BoundedSemaphore(4)
+        self.slots = threading.BoundedSemaphore(8)
 
     def _get(self, core, song_id, cookie, csrf):
         now = time.monotonic()
@@ -81,7 +81,7 @@ class SongMetadata:
         info = {key: value for key, value in info.items() if value}
         with self.lock:
             self.cache[song_id] = (now + 3600, info)
-            if len(self.cache) > 512:
+            if len(self.cache) > 2048:
                 self.cache.pop(next(iter(self.cache)))
         return info
 
@@ -90,30 +90,56 @@ class SongMetadata:
         if not ids:
             return {}
         cookie, csrf = core._active_cookie_and_csrf()
-        with ThreadPoolExecutor(max_workers=min(len(ids), 4)) as executor:
+        with ThreadPoolExecutor(max_workers=min(len(ids), 6)) as executor:
             jobs = {song_id: executor.submit(self._get, core, song_id, cookie, csrf)
                     for song_id in ids}
             return {song_id: job.result() for song_id, job in jobs.items()}
 
 
-def preference_profile(songs, metadata):
-    """Summarize only fields present in the sampled tracks."""
+def _weighted_shares(weighted_counter, top=10):
+    total = sum(val for val in weighted_counter.values() if val > 0)
+    if total <= 0:
+        return {}
+    ordered = sorted(
+        ((k, v) for k, v in weighted_counter.items() if v > 0),
+        key=lambda item: (-item[1], item[0]),
+    )[:top]
+    return {key: round(val / total, 4) for key, val in ordered}
+
+
+def preference_profile(songs, metadata, *, weights=None, sample_layers=None):
+    """Summarize observed and optional layer-weighted taste features across sampled tracks."""
     genres, tags, moods, languages, decades, albums = (Counter() for _ in range(6))
+    w_genres, w_moods, w_languages, w_decades = (Counter() for _ in range(4))
     tempos = []
     for song in songs:
-        info = metadata.get(song["id"], {})
-        genres.update(info.get("styles", []))
-        tags.update(info.get("tags", []))
-        moods.update(tag for tag in info.get("tags", []) if tag in _MOOD_TAGS)
+        sid = song["id"]
+        w = float(weights.get(sid, 1.0)) if weights else 1.0
+        if w <= 0:
+            w = 1.0
+        info = metadata.get(sid, {})
+        styles_list = info.get("styles", [])
+        tags_list = info.get("tags", [])
+        moods_list = [tag for tag in tags_list if tag in _MOOD_TAGS]
+        genres.update(styles_list)
+        tags.update(tags_list)
+        moods.update(moods_list)
+        for s in styles_list:
+            w_genres[s] += w
+        for m in moods_list:
+            w_moods[m] += w
         if info.get("language"):
             languages[info["language"]] += 1
+            w_languages[info["language"]] += w
         if info.get("bpm"):
             tempos.append(info["bpm"])
         if song.get("year"):
-            decades[str(10 * (int(song["year"]) // 10)) + "s"] += 1
+            dec = str(10 * (int(song["year"]) // 10)) + "s"
+            decades[dec] += 1
+            w_decades[dec] += w
         if song.get("album") and song["album"] != "?":
             albums[song["album"]] += 1
-    return {
+    out = {
         "sampled_songs": len(songs),
         "songs_with_encyclopedia_metadata": sum(bool(metadata.get(song["id"])) for song in songs),
         "styles": dict(genres.most_common(10)),
@@ -125,3 +151,11 @@ def preference_profile(songs, metadata):
         "tempo_bpm": ({"median": median(tempos), "min": min(tempos), "max": max(tempos),
                        "sample_size": len(tempos)} if tempos else None),
     }
+    if weights is not None:
+        out["weighted_styles"] = _weighted_shares(w_genres, top=12)
+        out["weighted_moods"] = _weighted_shares(w_moods, top=10)
+        out["weighted_languages"] = _weighted_shares(w_languages, top=8)
+        out["weighted_decades"] = _weighted_shares(w_decades, top=8)
+    if sample_layers is not None:
+        out["sample_layers"] = dict(sample_layers)
+    return out

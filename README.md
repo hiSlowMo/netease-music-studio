@@ -10,13 +10,13 @@
 
 ## 功能
 
-**73 个核心工具**，另有可选的「一起听」和「歌曲速写」扩展。
+**83 个核心工具**，另有可选的「一起听」和「歌曲速写」扩展。
 
 | 类别 | 工具 |
 |---|---|
 | 播放 | `search_song`、`play_song`、`get_app_playback_link`、`pause_song`、`resume_song`、`next_song`、`previous_song`、`stop_song`、`seek_song`、`set_volume`、`get_playback_state`、`get_playback_queue`、`queue_songs`、`set_playback_mode`、`play_music`、`get_song_url` |
-| 歌单 | `list_my_playlists`、`get_playlist_songs`、`create_playlist`、`add_to_playlist`、`remove_from_playlist`、`update_playlist_description`、`update_playlist_cover`、`reorder_playlist_tracks`、`rename_playlist`、`delete_playlist`、`dedupe_playlist`、`move_playlist_tracks`、`sort_playlist_tracks`、`merge_playlists` |
-| 推荐 | `daily_recommend`、`recommend_music`、`save_recommendations`、`get_personal_fm`、`get_private_radar`、`get_similar_songs` |
+| 歌单 | `list_my_playlists`、`get_playlist_songs`、`create_playlist`、`add_to_playlist`、`remove_from_playlist`、`update_playlist_description`、`update_playlist_cover`、`update_playlist_privacy`、`reorder_playlist_tracks`、`rename_playlist`、`delete_playlist`、`dedupe_playlist`、`move_playlist_tracks`、`sort_playlist_tracks`、`merge_playlists` |
+| 推荐与决策证据 | `daily_recommend`、`recommend_music`、`record_recommendation_feedback`、`get_taste_memory`、`get_candidate_evidence`、`get_listening_evidence`、`get_recommendation_history`、`get_feedback_history`、`get_listening_sessions`、`get_candidate_relations`、`get_user_taste_profile`、`save_recommendations`、`get_personal_fm`、`get_private_radar`、`get_similar_songs` |
 | 歌手和专辑 | `search_artist`、`get_artist_hot_songs`、`get_artist_details`、`get_artist_albums`、`get_album_details`、`get_album_songs`、`get_artist_similar`、`get_song_details` |
 | 歌词 | `get_song_lyrics`、`get_timed_lyrics`、`get_current_lyrics`、`search_lyrics`、`find_lyrics_by_theme` |
 | 听歌数据 | `get_play_history`、`get_recent_plays`、`get_listening_profile`、`get_listening_report`、`get_liked_songs`、`account_status` |
@@ -28,8 +28,9 @@
 - **红心歌单**：`get_liked_songs` 默认返回歌曲名、歌手、专辑，支持 `offset` / `limit` 分页。
 - **私人雷达**：`get_private_radar` 读取网易云私人雷达歌单（默认 ID `3136952023`，可用 `NETEASE_PRIVATE_RADAR_ID` 覆盖）。
 - `get_artist_similar` 需要网易云登录。其余歌手和专辑探索工具可查公开曲库。
-- `recommend_music` 用听歌排行、红心歌曲和今日推荐选种子或候选，结合网易云音乐百科返回曲风、情绪标签、语言、BPM 和发行年代的抽样画像。每首推荐附带来源和理由。`mode: "explore"` 可扩展到其他曲风及相似歌手的专辑。
-- 推荐默认跳过已知播放过或已红心的歌曲。`history_sources` 和 `host_history` 表示实际使用的记录。`history_status` 分为 `matched`、`not_found` 和 `unavailable`，分别对应命中、在所查范围未找到和缺少可用记录。
+- **面向大模型的音乐推荐决策基础设施（`v5.0.0` / `adaptive-mmr-bandit-v4.0`）**：`recommend_music` 升级为结构化证据引擎，为每首候选提供完整 `candidate_evidence`（统一歌曲实体 `canonical_id`/版本/诚实 `isrc`、逐通道 `retrieval_evidence` 含原始排名/分数/种子歌与真实歌单 ID/共现次数、8 态可解释 `listening_evidence`、带 `value/source/confidence/updated_at` 溯源的 `music_features`、`preference_evidence`、`exposure_history`、MMR 重排轨迹）以及 `decision_context` 简报、Top-K 候选关系与会话上下文；支持 `evidence_level`（`compact/standard/verbose`）按需控制 Token 开销、`styles`/`tempo_range`/`exclude_recent_exposures` 约束，以及 7 个只读按需查询工具（`get_candidate_evidence`、`get_listening_evidence`、`get_recommendation_history`、`get_feedback_history`、`get_listening_sessions`、`get_candidate_relations`、`get_user_taste_profile`）。
+- **全链路曝光反馈台账与离线评估**：记录 `request_id`/`recommendation_batch_id`/`impression_id` 与 6 阶段生命周期（`candidate→generated→delivered→impression→played→feedback`），区分显式反馈与隐式播放（歌单移除与未播放曝光永不伪造负向偏好），支持历史反馈纠错与 Bandit 重建，并提供 11 项离线指标（Precision@10、NDCG@10、Recall@K、Novelty、Coverage、ILD、重复/跳过/收藏率等）及 `mcp_raw` vs `llm_reranked` vs `llm_curated` 对照分析。
+- 推荐默认跳过已知播放过、已红心或已屏蔽的歌曲。`history_sources` 和 `host_history` 表示实际使用的记录。`history_status` 分为 `matched`、`not_found` 和 `unavailable`，分别对应命中、在所查范围未找到和缺少可用记录。
 - 歌单重排、去重、批量移动、排序和合并会复核完整曲目。删除前可用 `delete_playlist` 预览，用户确认后传 `confirm: true`。`update_playlist_cover` 接受 700 KiB 以内的 JPEG／PNG Base64，或网易云封面 CDN 的 HTTPS 链接。
 - OAuth 写操作使用 `netease.write`。`MCP_READ_ONLY=true` 会隐藏并拒绝写工具，同时停用主机播放器与周期任务。
 

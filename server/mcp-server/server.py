@@ -21,7 +21,12 @@ from http.server import HTTPServer
 
 from listening import artist_change, event_timestamp, period_bounds, summarize
 from music_automation import CADENCES, WORKFLOWS, MusicScheduler, next_occurrence
-from music_state import MusicState
+from music_state import (
+    EVENT_ORIGINS as _EVENT_ORIGINS,
+    EXPOSURE_STAGES as _EXPOSURE_STAGES,
+    FEEDBACK_WEIGHTS as _FEEDBACK_WEIGHTS,
+    MusicState,
+)
 from native_playback import NetEaseMacPlayer
 from oauth import (
     AUDIO_LEVELS,
@@ -48,9 +53,28 @@ from qrlogin import (
     run_cli_refresh_cookie,
     save_cookie_to_env,
 )
+from recommender import (
+    DISCOVERY_GENRES as _DISCOVERY_GENRES,
+    EVIDENCE_LEVELS as _EVIDENCE_LEVELS,
+    RECALL_SOURCES as _RECALL_SOURCES,
+    STRATEGY_VARIANTS as _STRATEGY_VARIANTS,
+    TEMPO_BANDS as _TEMPO_BANDS,
+    get_candidate_evidence as _get_candidate_evidence_impl,
+    get_candidate_relations as _get_candidate_relations_impl,
+    get_feedback_history as _get_feedback_history_impl,
+    get_listening_evidence as _get_listening_evidence_impl,
+    get_listening_sessions as _get_listening_sessions_impl,
+    get_recommendation_history as _get_recommendation_history_impl,
+    get_taste_memory as _get_taste_memory_impl,
+    get_user_taste_profile as _get_user_taste_profile_impl,
+    invalidate_owned_library_cache as _invalidate_owned_library_cache,
+    recommend_music as _recommend_music_impl,
+    record_implicit_action as _record_implicit_action,
+    record_recommendation_feedback as _record_recommendation_feedback_impl,
+)
 from together.lyrics import lines_at, timed_lines
 
-VERSION = "4.3.1"
+VERSION = "5.0.1"
 
 # --- .env loading ---
 _DOTENV_PATH = None
@@ -1311,9 +1335,11 @@ def list_my_playlists(params):
     output = []
     for p in playlists:
         owner = "mine" if str(_object(p.get('creator')).get('userId')) == str(uid) else "collected"
+        raw_privacy = p.get('privacy')
+        vis = " [private]" if raw_privacy in (10, '10') else (" [public]" if raw_privacy in (0, '0') else "")
         description = p.get('description')
         suffix = f" | {description[:30]}" if isinstance(description, str) and description else ""
-        output.append(f"ID:{p['id']} | {p.get('name') or '?'} | {p.get('trackCount', 0)} songs ({owner}){suffix}")
+        output.append(f"ID:{p['id']} | {p.get('name') or '?'} | {p.get('trackCount', 0)} songs ({owner}){vis}{suffix}")
     return {"playlists": output}
 
 def _parse_song_id_list(value):
@@ -1385,7 +1411,10 @@ def _write_playlist_tracks(playlist_id, ids, operation, *, previous_ids=None, ex
                 return {"error": "Playlist tracks changed before the edit. Read the playlist again."}
             if generation is not None and _cookie_state()[2] != generation:
                 return {"error": "NetEase credentials changed before the edit. Read the playlist again."}
-        return write_call('/playlist/manipulate/tracks', payload)
+        res = write_call('/playlist/manipulate/tracks', payload)
+        if _object(res).get('code') == 200:
+            _invalidate_owned_library_cache()
+        return res
 
 def _fetch_song_details(ids, *, strict=False, timeout=None):
     options = {"timeout": timeout} if timeout is not None else {}
@@ -1544,6 +1573,7 @@ def like_song(params):
     if not result or result.get('code') != 200:
         return {"error": "Failed to like/unlike song", "detail": result}
     action = "Liked" if like else "Unliked"
+    _record_implicit_action(_CORE_REF, "like" if like else "dislike", [song_id])
     return {"status": f"{action} song {song_id}"}
 
 def update_playlist_description(params):
@@ -1659,7 +1689,14 @@ def delete_playlist(params):
     with _playlist_lock(pid), _pinned_netease_cookie() as generation:
         playlist, error = _owned_playlist(pid)
         if error:
+            if "belongs to the active NetEase account" in error.get("error", ""):
+                return {
+                    "error": error["error"] + ". Only playlists you created can be deleted; "
+                             "to remove a collected playlist, call subscribe_playlist(subscribe=False).",
+                }
             return error
+        if playlist.get('specialType') == 5:
+            return {"error": "The built-in Liked Songs playlist cannot be deleted."}
         name = playlist.get('name')
         if not isinstance(name, str) or not name.strip():
             return {"error": "NetEase did not return the playlist name"}
@@ -1667,10 +1704,82 @@ def delete_playlist(params):
             return {"status": "confirmation_required", "playlist_id": pid, "name": name}
         if generation is not None and _cookie_state()[2] != generation:
             return {"error": "NetEase credentials changed before deletion. Preview the playlist again."}
-        result = write_call('/playlist/remove', {'ids': json.dumps([pid])})
+        payload = {'ids': json.dumps([pid])}
+        result = write_call('/playlist/remove', payload)
+        if result.get('code') != 200 and not _write_outcome_unknown(result):
+            eapi_result = _netease_result(netease_eapi('/api/playlist/remove', payload))
+            if eapi_result.get('code') == 200:
+                result = eapi_result
+            else:
+                result = {"code": result.get('code'), "weapi": result, "eapi": eapi_result}
     if result.get('code') != 200:
         return {"error": "Failed to delete playlist", "detail": result}
+    _invalidate_owned_library_cache()
     return {"playlist_id": pid, "status": "deleted"}
+
+def update_playlist_privacy(params):
+    """Switch an owned playlist between public (0) and private (10)."""
+    pid = _positive_int(params.get('playlist_id'))
+    if pid is None:
+        return {"error": "playlist_id must be a positive integer"}
+    raw_privacy = params.get('privacy')
+    raw_public = params.get('public')
+    if raw_privacy is not None and raw_public is not None:
+        return {"error": "Provide either privacy (0/10 or 'public'/'private') or public (boolean), not both."}
+    if raw_public is not None:
+        if not isinstance(raw_public, bool):
+            return {"error": "public must be a boolean"}
+        target_privacy = 0 if raw_public else 10
+    elif raw_privacy is not None:
+        if isinstance(raw_privacy, bool):
+            return {"error": "privacy must be 0 (public), 10 (private), 'public', or 'private'"}
+        if isinstance(raw_privacy, str) and raw_privacy.strip().casefold() in ("public", "private"):
+            target_privacy = 0 if raw_privacy.strip().casefold() == "public" else 10
+        else:
+            try:
+                target_privacy = int(raw_privacy)
+            except (TypeError, ValueError, OverflowError):
+                return {"error": "privacy must be 0 (public), 10 (private), 'public', or 'private'"}
+            if target_privacy not in (0, 10):
+                return {"error": "privacy must be 0 (public) or 10 (private)"}
+    else:
+        return {"error": "Provide privacy (0=public, 10=private) or public (true/false)."}
+
+    visibility = "public" if target_privacy == 0 else "private"
+    with _playlist_lock(pid), _pinned_netease_cookie() as generation:
+        playlist, error = _owned_playlist(pid)
+        if error:
+            return error
+        if playlist.get('specialType') == 5:
+            return {"error": "Privacy of the built-in Liked Songs playlist cannot be changed here."}
+        name = playlist.get('name') or '?'
+        current_privacy = playlist.get('privacy')
+        if current_privacy in (target_privacy, str(target_privacy)):
+            return {"playlist_id": pid, "name": name, "privacy": target_privacy,
+                    "visibility": visibility, "status": "unchanged"}
+        if generation is not None and _cookie_state()[2] != generation:
+            return {"error": "NetEase credentials changed before updating privacy. Try again."}
+        eapi_result = _netease_result(
+            netease_eapi('/api/playlist/update/privacy', {'id': str(pid), 'privacy': target_privacy})
+        )
+        result = eapi_result
+        if result.get('code') != 200 and not _write_outcome_unknown(result):
+            fallback = write_call('/playlist/update/privacy', {'id': str(pid), 'privacy': str(target_privacy)})
+            if fallback.get('code') == 200:
+                result = fallback
+            else:
+                result = {"code": result.get('code'), "eapi": eapi_result, "weapi": fallback}
+    if result.get('code') != 200:
+        hint = (
+            " Note: NetEase Cloud Music supports switching private playlists to public (privacy=0), "
+            "but its backend may restrict converting an existing public playlist back to private (privacy=10). "
+            "If NetEase rejects privacy=10, create a new private playlist with create_playlist(privacy=10) "
+            "and copy tracks with merge_playlists."
+            if target_privacy == 10 else ""
+        )
+        return {"error": "Failed to update playlist privacy." + hint, "playlist_id": pid, "detail": result}
+    return {"playlist_id": pid, "name": name, "privacy": target_privacy,
+            "visibility": visibility, "status": "updated"}
 
 def dedupe_playlist(params):
     """Remove repeated song IDs from a playlist while preserving first occurrences."""
@@ -2482,10 +2591,6 @@ def _song_artist_names(song):
     return [name.strip() for artist in artists
             if isinstance(name := artist.get('name'), str) and name.strip()]
 
-_DISCOVERY_GENRES = ("爵士", "古典", "电子", "民谣", "摇滚", "说唱", "R&B/Soul", "蓝调", "拉丁", "世界音乐")
-_RECOMMENDATION_SCORES = {"daily": (2.3, 1.5), "similar": (2.4, 2.7),
-                          "category": (1.8, 2.1), "related_album": (1.8, 2.6)}
-
 def _category_songs(genre):
     """Read a small set of tracks attributed to NetEase's playlist category."""
     query = urllib.parse.urlencode({"cat": genre, "order": "hot", "limit": 3, "offset": 0})
@@ -2497,13 +2602,14 @@ def _category_songs(genre):
     output = []
     observed = not playlists
     for playlist in playlists[:3]:
-        detail, error = _playlist_details(_positive_int(playlist["id"]))
+        pid = _positive_int(playlist["id"])
+        detail, error = _playlist_details(pid)
         if error:
             continue
         tracks = _record_list(detail.get("tracks"), id_key="id")
         if tracks is not None:
             observed = True
-            output.extend((song, playlist.get("name")) for song in tracks[:20])
+            output.extend((song, playlist.get("name"), pid) for song in tracks[:20])
     return output if observed else None
 
 def _related_album_songs(seed):
@@ -2535,222 +2641,61 @@ def _related_album_songs(seed):
         reason += "这张专辑在本次取样中收藏数最低。"
     return [(song, reason) for song in songs[:6]]
 
-def recommend_music(params, *, similar_only=False, exclude_ids=()):
-    """Build an explainable recommendation list from listening history and similar songs."""
-    limit = _bounded_int(params.get('limit'), 10, 1, 30)
-    include_heard = str(params.get('include_heard', 'false')).lower() == 'true'
-    mode = params.get("mode", "balanced")
-    if mode not in ("balanced", "explore"):
-        return {"error": "mode must be balanced or explore"}
-    genre = params.get("genre")
-    if genre is not None and (not isinstance(genre, str) or not genre.strip() or len(genre) > 40):
-        return {"error": "genre must be a non-empty NetEase playlist category (max 40 characters)"}
-    genre = genre.strip() if genre else None
-    raw_seed = params.get('seed_song_id')
-    explicit_seed = None
-    if raw_seed not in (None, ''):
-        explicit_seed = _positive_int(raw_seed)
-        if explicit_seed is None:
-            return {"error": "seed_song_id must be a positive integer"}
+def recommend_music(params, *, similar_only=False, exclude_ids=(), allow_feedback_write=True):
+    """Build an explainable, self-evolving recommendation list with LLM co-reasoning support."""
+    return _recommend_music_impl(
+        _CORE_REF, params, similar_only=similar_only, exclude_ids=exclude_ids,
+        allow_feedback_write=allow_feedback_write,
+    )
 
-    generation = _account_cache_generation()
-    uid = get_uid()
-    if not uid and explicit_seed is None and genre is None:
-        return {"error": "Cannot determine user ID (MUSIC_U missing or expired?)"}
-    has_account_context = bool(uid or _parse_cookie(current_cookie()).get('MUSIC_U'))
+def record_recommendation_feedback(params):
+    """Record single or batch structured taste feedback so the recommendation engine adapts over time."""
+    return _record_recommendation_feedback_impl(_CORE_REF, params)
 
-    weekly_records = all_time_records = liked_ids = None
-    if uid:
-        weekly_records = _play_records(netease_weapi('/v1/play/record', {'uid': uid, 'type': 1}), False)
-        all_time_records = _play_records(netease_weapi('/v1/play/record', {'uid': uid, 'type': 0}), True)
-        liked_ids = _liked_ids(_liked_songs_result(uid))
-    recent_records = _recent_records(_recent_plays(100)) if has_account_context else None
-    history_sources = {
-        "weekly": weekly_records is not None,
-        "all_time": all_time_records is not None,
-        "liked": liked_ids is not None,
-        "recent": recent_records is not None,
-    }
-    local_ids, local_limited = [], False
-    if has_account_context and os.path.isfile(MUSIC_STATE.path):
-        owner = _verified_playback_uid()
-        if owner is not None:
-            try:
-                local_ids, local_limited = MUSIC_STATE.heard_song_ids(owner)
-            except (OSError, sqlite3.Error):
-                pass
-    has_history = any(history_sources.values()) or bool(local_ids)
-    warnings = [
-        label for source, label in (
-            ("weekly", "Weekly play history is unavailable"),
-            ("all_time", "All-time play history is unavailable"),
-            ("liked", "Liked-song history is unavailable"),
-            ("recent", "Recent-play history is unavailable"),
-        ) if not history_sources[source]
-    ]
+def get_taste_memory(params):
+    """Inspect learned recommendation weights, taste notes, blocks, and feedback stats."""
+    return _get_taste_memory_impl(_CORE_REF, params)
 
-    weekly_artists, weekly_songs, weekly_counts = _rank_play_records(weekly_records or [])
-    all_artists, all_songs, all_counts = _rank_play_records(all_time_records or [])
-    artist_names = {}
-    for name, _ in weekly_artists.most_common(5) + all_artists.most_common(10):
-        artist_names.setdefault(name.casefold(), name)
-    top_artists = list(artist_names.values())[:5]
-    top_artist_keys = {name.casefold() for name in top_artists}
+def get_candidate_evidence(params):
+    """Read structured candidate_evidence for specific song ID(s)."""
+    return _get_candidate_evidence_impl(_CORE_REF, params)
 
-    known_ids = set(weekly_songs) | set(all_songs) | set(liked_ids or [])
-    known_ids.update(_positive_int(song['id']) for _, song in (recent_records or [])[:100])
-    known_ids.update(local_ids)
+def get_listening_evidence(params):
+    """Read explainable multi-tier listening match evidence for song ID(s)."""
+    return _get_listening_evidence_impl(_CORE_REF, params)
 
-    candidates = {}
-    filtered_heard_ids = set()
-    filtered_excluded = set()
-    excluded = set(exclude_ids)
-    source_count = 0
+def get_recommendation_history(params):
+    """Read historical recommendation batches and exposure lifecycle ledger."""
+    return _get_recommendation_history_impl(_CORE_REF, params)
 
-    def add_candidate(song, source, reason):
-        song_id = _positive_int(song['id'])
-        if song_id == explicit_seed:
-            return
-        if song_id in excluded:
-            filtered_excluded.add(song_id)
-            return
-        if song_id in known_ids and not include_heard:
-            filtered_heard_ids.add(song_id)
-            return
-        familiar_artist = next((name for name in _song_artist_names(song)
-                                if name.casefold() in top_artist_keys), None)
-        familiar_score, new_score = _RECOMMENDATION_SCORES[source]
-        score = familiar_score if familiar_artist else new_score
-        existing = candidates.get(song_id)
-        if existing is None:
-            existing = dict(_song_summary(song), id=song_id, sources=[], reasons=[], score=score)
-            candidates[song_id] = existing
-        if source not in existing["sources"]:
-            existing["sources"].append(source)
-        if reason not in existing["reasons"]:
-            existing["reasons"].append(reason)
-        if familiar_artist:
-            evidence = f"歌手 {familiar_artist} 出现在你的常听排行中。"
-            if evidence not in existing["reasons"]:
-                existing["reasons"].append(evidence)
-        existing["score"] = max(existing["score"], score)
+def get_feedback_history(params):
+    """Read structured feedback ledger with audit provenance."""
+    return _get_feedback_history_impl(_CORE_REF, params)
 
-    daily_songs = None
-    if has_account_context and genre is None and not similar_only:
-        daily_songs = _daily_songs(netease_request('/api/v3/discovery/recommend/songs', method='GET'))
-    if daily_songs is not None and genre is None:
-        source_count += 1
-        for song in daily_songs:
-            add_candidate(song, "daily", "来自网易云今日私人推荐。")
-    elif genre is None and not similar_only:
-        warnings.append("Daily recommendations are unavailable")
+def get_listening_sessions(params):
+    """Read chronological listening sessions and style transition analysis."""
+    return _get_listening_sessions_impl(_CORE_REF, params)
 
-    seed_sources = {explicit_seed: "requested"} if explicit_seed is not None else {
-        song_id: "plays" for song_id, _ in Counter(weekly_counts or all_counts).most_common(3)
-    }
-    if explicit_seed is None:
-        for song_id in (liked_ids or [])[:2]:
-            seed_sources.setdefault(song_id, "liked")
-    missing_seeds = [song_id for song_id in seed_sources if song_id not in weekly_songs and song_id not in all_songs]
-    fetched = {_positive_int(song["id"]): song for song in _song_details(missing_seeds)}
-    seed_records = {}
-    seed_songs = []
-    profile_songs = []
-    for seed_id, source in seed_sources.items():
-        seed = weekly_songs.get(seed_id) or all_songs.get(seed_id) or fetched.get(seed_id, {})
-        seed_records[seed_id] = seed
-        summary = dict(_song_summary(seed), id=seed_id)
-        profile_songs.append(summary)
-        seed_songs.append({"id": seed_id, "name": summary['name'], "artists": summary['artists'], "source": source})
-        if genre is not None:
-            continue
-        seed_label = f"《{summary['name']}》"
-        if summary['name'] == '?':
-            warnings.append(f"Title for seed song {seed_id} is unavailable")
-            seed_label = f"ID {seed_id}"
-        origin = {"requested": "指定歌曲", "liked": "红心歌曲", "plays": "播放排行中的歌曲"}[source]
-        songs, error = _similar_songs(seed_id)
-        if error:
-            warnings.append(f"Similar songs for seed {seed_id} are unavailable")
-            continue
-        source_count += 1
-        for song in songs:
-            add_candidate(song, "similar", f"网易云将这首歌列为{origin} {seed_label} 的相似歌曲。")
+def get_candidate_relations(params):
+    """Read Top-K or full pairwise musical relations among songs or a batch."""
+    return _get_candidate_relations_impl(_CORE_REF, params)
 
-    metadata = MUSIC_METADATA.get_many(_CORE_REF, seed_sources)
-    profile = preference_profile(profile_songs, metadata)
-    exploration_genre = genre
-    if mode == "explore" and genre is None:
-        styles = (*profile["styles"], *profile["tags"])
-        exploration_genre = next((item for item in _DISCOVERY_GENRES
-                                  if not any(item.casefold() in style.casefold() for style in styles)), None)
-    if exploration_genre:
-        category = _category_songs(exploration_genre)
-        if category is None:
-            warnings.append(f"Playlist category {exploration_genre} is unavailable")
-        else:
-            source_count += 1
-            for song, name in category:
-                evidence = f"来自网易云「{exploration_genre}」分类歌单"
-                add_candidate(song, "category", f"{evidence}《{name}》。" if name else f"{evidence}。")
-    if mode == "explore" and genre is None and seed_records:
-        related_songs = _related_album_songs(next(iter(seed_records.values())))
-        if related_songs:
-            source_count += 1
-        for song, reason in related_songs:
-            add_candidate(song, "related_album", reason)
+def get_user_taste_profile(params):
+    """Read unified long-term, short-term, explicit & implicit taste profile plus offline eval."""
+    return _get_user_taste_profile_impl(_CORE_REF, params)
 
-    if _account_cache_generation() != generation:
-        return {"error": "NetEase credentials changed during recommendation. Try again."}
-    if not source_count:
-        return {"error": "Failed to build recommendations", "history_sources": history_sources, "warnings": warnings}
-    ranked = sorted(candidates.values(), key=lambda item: (-item["score"], item["id"]))
-    if mode == "explore" and genre is None:
-        discovery = [item for item in ranked if {"category", "related_album"}.intersection(item["sources"])]
-        featured = discovery[:max(1, limit // 3)]
-        featured_ids = {item["id"] for item in featured}
-        ranked = featured + [item for item in ranked if item["id"] not in featured_ids]
-    recommendations = []
-    for item in ranked[:limit]:
-        item = dict(item)
-        if item['id'] in known_ids:
-            item.update(history_status="matched", heard_before=True)
-            item["reasons"].append("已在播放或红心记录中找到，本次按 include_heard 保留。")
-        elif has_history:
-            item.update(history_status="not_found", heard_before=False)
-            item["reasons"].append("在已查询的播放或红心记录中未找到。")
-        else:
-            item.update(history_status="unavailable", heard_before=None)
-            item["reasons"].append("播放和红心记录当前不可用。")
-        item["reason"] = " ".join(item.pop("reasons"))
-        recommendations.append(item)
-    out = {
-        "recommendations": recommendations,
-        "song_ids": [item["id"] for item in recommendations],
-        "top_artists": top_artists,
-        "seeds": seed_songs,
-        "history_sources": history_sources,
-        "host_history": {"known_songs": len(local_ids), "query_limit_reached": local_limited},
-        "include_heard": include_heard,
-        "profile": profile,
-        "mode": mode,
-        "discovery_category": exploration_genre,
-        "filtered": {"already_heard": len(filtered_heard_ids),
-                     "already_in_target": len(filtered_excluded),
-                     "already_heard_ids": sorted(filtered_heard_ids)},
-    }
-    if warnings:
-        out["warnings"] = warnings
-    if not recommendations:
-        out["note"] = "No candidates remain after filtering." if filtered_heard_ids else "No candidates were returned."
-    return out
-
-def save_recommendations(params, *, expected_generation=None, before_write=None):
+def save_recommendations(params, *, expected_generation=None, before_write=None, implicit_save=True):
     """Save a selected set of song IDs to an owned playlist, private by default."""
     song_ids = _id_array(params.get("song_ids"))
     if not song_ids:
         return {"error": "song_ids must be an array of 1 to 100 positive song IDs"}
     ids = list(dict.fromkeys(song_ids))
+    endorse = params.get("endorse", False)
+    if type(endorse) is not bool:
+        return {"error": "endorse must be a boolean"}
+    track_impressions = params.get("track_impressions", True)
+    if type(track_impressions) is not bool:
+        return {"error": "track_impressions must be a boolean"}
     target = params.get("playlist_id")
     name = params.get("name")
     if target is not None:
@@ -2788,6 +2733,12 @@ def save_recommendations(params, *, expected_generation=None, before_write=None)
                 })
                 if result.get("code") != 200:
                     return {"error": "NetEase did not confirm adding the songs.", "playlist_id": pid, "detail": result}
+                _invalidate_owned_library_cache()
+    if implicit_save:
+        if endorse:
+            _record_implicit_action(_CORE_REF, "save", ids)
+        elif track_impressions:
+            _record_implicit_action(_CORE_REF, "impression", ids, dedupe_window=300.0)
     return {"playlist_id": pid, "status": "saved", "added": len(missing),
             "already_present": len(ids) - len(missing), "song_ids": ids}
 
@@ -2978,7 +2929,11 @@ def post_comment(params):
             "comment_id": _positive_int(comment.get("commentId") or result.get("commentId"))}
 
 _WORKFLOW_FIELDS = {
-    "discover": {"limit", "mode", "genre", "seed_song_id", "seed_query", "include_heard"},
+    "discover": {
+        "limit", "mode", "genre", "seed_song_id", "seed_query", "include_heard",
+        "novelty", "wildcard_slots", "moods", "languages", "decades", "tempo",
+        "focus_artists", "avoid_artists",
+    },
     "organize_likes": {"limit", "group_by"},
     "listening_report": {"period", "date", "source", "top"},
 }
@@ -3003,8 +2958,8 @@ def _workflow_options(workflow, options):
         except (ValueError, OSError) as error:
             return {"error": str(error)}
     if workflow == "discover":
-        if options.get("mode", "balanced") not in ("balanced", "explore"):
-            return {"error": "mode must be balanced or explore."}
+        if options.get("mode", "balanced") not in ("familiar", "balanced", "explore"):
+            return {"error": "mode must be familiar, balanced or explore."}
         for key, maximum in (("genre", 40), ("seed_query", 200)):
             if key in options and (not isinstance(options[key], str) or
                                    not 0 < len(options[key].strip()) <= maximum):
@@ -3015,6 +2970,24 @@ def _workflow_options(workflow, options):
             return {"error": "Choose one of seed_song_id, seed_query or genre."}
         if "include_heard" in options and type(options["include_heard"]) is not bool:
             return {"error": "include_heard must be a boolean."}
+        if "track_impressions" in options and type(options["track_impressions"]) is not bool:
+            return {"error": "track_impressions must be a boolean."}
+        if "novelty" in options and (isinstance(options["novelty"], bool)
+                                     or not isinstance(options["novelty"], (int, float))
+                                     or not 0.0 <= float(options["novelty"]) <= 1.0):
+            return {"error": "novelty must be a number between 0 and 1."}
+        if "wildcard_slots" in options and (type(options["wildcard_slots"]) is not int
+                                            or not 0 <= options["wildcard_slots"] <= 5):
+            return {"error": "wildcard_slots must be an integer from 0 to 5."}
+        if "tempo" in options and options["tempo"] not in _TEMPO_BANDS:
+            return {"error": "tempo must be slow, medium or fast."}
+        for key, max_items, max_len in (("moods", 5, 24), ("languages", 3, 24),
+                                        ("decades", 4, 10), ("focus_artists", 5, 60), ("avoid_artists", 10, 60)):
+            if key in options:
+                val = options[key]
+                if (not isinstance(val, list) or len(val) > max_items or
+                        any(not isinstance(item, str) or not 0 < len(item.strip()) <= max_len for item in val)):
+                    return {"error": f"{key} must be an array of up to {max_items} non-empty strings."}
     return None
 
 def _organize_likes(options):
@@ -3114,7 +3087,7 @@ def build_music_playlist(params):
         if not ids:
             return {"error": "No songs were returned for the requested playlist."}
         saved = save_recommendations({"song_ids": ids, "playlist_id": playlist_id, "name": name},
-                                     expected_generation=generation)
+                                     expected_generation=generation, implicit_save=False)
     return dict(saved, workflow=workflow)
 
 _VERIFIED_ACCOUNT_LOCK = threading.Lock()
@@ -3175,7 +3148,7 @@ def _scheduled_workflow(scheduler, row, identity):
                     and scheduler.can_write(row["id"], row["run_id"]))
 
         saved = save_recommendations({"song_ids": ids, "playlist_id": int(row["playlist_id"])},
-                                     expected_generation=generation, before_write=may_write)
+                                     expected_generation=generation, before_write=may_write, implicit_save=False)
     saved.pop("detail", None)
     return dict(result, playlist=saved, **({"error": saved["error"]} if "error" in saved else {}))
 
@@ -3633,12 +3606,21 @@ _SOCIAL_ITEM = {"resource_type": {"type": "string", "enum": ["song", "playlist"]
                 "resource_id": _SOCIAL_ID, "text": {"type": "string", "maxLength": 500}}
 _WORKFLOW_SCHEMA = {
     "workflow": {"type": "string", "enum": list(WORKFLOWS)},
-    "options": {"type": "object", "description": "discover: limit, mode, genre, seed_song_id or seed_query, "
-                "include_heard. organize_likes: limit, group_by (style, artist, decade). "
+    "options": {"type": "object", "description": "discover: limit, mode (familiar, balanced, explore), novelty, "
+                "wildcard_slots, genre, moods, languages, decades, tempo, focus_artists, avoid_artists, "
+                "seed_song_id or seed_query, include_heard. organize_likes: limit, group_by (style, artist, decade). "
                 "listening_report: period, date, source, top.", "properties": {
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50},
-                    "mode": {"type": "string", "enum": ["balanced", "explore"]},
+                    "mode": {"type": "string", "enum": ["familiar", "balanced", "explore"]},
+                    "novelty": {"type": "number", "minimum": 0, "maximum": 1},
+                    "wildcard_slots": {"type": "integer", "minimum": 0, "maximum": 5},
                     "genre": {"type": "string", "maxLength": 40},
+                    "moods": {"type": "array", "items": {"type": "string", "maxLength": 24}, "maxItems": 5},
+                    "languages": {"type": "array", "items": {"type": "string", "maxLength": 24}, "maxItems": 3},
+                    "decades": {"type": "array", "items": {"type": "string", "pattern": "^[12][0-9]{2}0s$"}, "maxItems": 4},
+                    "tempo": {"type": "string", "enum": list(_TEMPO_BANDS)},
+                    "focus_artists": {"type": "array", "items": {"type": "string", "maxLength": 60}, "maxItems": 5},
+                    "avoid_artists": {"type": "array", "items": {"type": "string", "maxLength": 60}, "maxItems": 10},
                     "seed_song_id": _SOCIAL_ID, "seed_query": {"type": "string", "maxLength": 200},
                     "include_heard": {"type": "boolean"},
                     "group_by": {"type": "string", "enum": ["style", "artist", "decade"]},
@@ -3649,6 +3631,43 @@ _WORKFLOW_SCHEMA = {
                 }, "additionalProperties": False},
 }
 _SCHEDULE_ID_SCHEMA = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+_FEEDBACK_ITEM_PROPS = {
+    "action": {"type": "string", "enum": sorted(_FEEDBACK_WEIGHTS),
+               "description": "love, like, okay, dislike, veto, skip, more_like_this, less_like_this, "
+                              "save, play, impression (record delivered exposure without taste bias), "
+                              "audition (mark neutral preview listen), block_song, block_artist, or unblock. "
+                              "Optional if rating is given."},
+    "rating": {"type": "integer", "minimum": 1, "maximum": 5,
+               "description": "Structured 1-5 rating (5=love, 4=like, 3=okay, 2=dislike, 1=veto)."},
+    "tier": {"type": "string", "description": "Alias for action/rating (e.g. very_like, like, okay, dislike, veto)."},
+    "song_id": {"type": "integer", "minimum": 1},
+    "artist": {"type": "string", "maxLength": 100},
+    "artists": {"type": "array", "items": {"type": "string", "maxLength": 100}, "maxItems": 5},
+    "styles": {"type": "array", "items": {"type": "string", "maxLength": 40}, "maxItems": 5},
+    "moods": {"type": "array", "items": {"type": "string", "maxLength": 24}, "maxItems": 5},
+    "reason_tags": {"type": "array", "items": {"type": "string", "maxLength": 32}, "maxItems": 8,
+                    "description": "Structured short reason tags (e.g. 抓耳, 不吵, 旋律说唱, 太成熟, 编曲过重)."},
+    "language": {"type": "string", "maxLength": 40},
+    "decade": {"type": "string", "pattern": "^[12][0-9]{2}0s$"},
+    "sources": {"type": "array", "items": {"type": "string", "enum": list(_RECALL_SOURCES)}, "maxItems": 5},
+    "scope": {"type": "string", "enum": ["song", "vibe", "full"],
+              "description": "song: penalize only this song/tags/source without down-ranking its genre/artist; "
+                             "vibe: gentle genre/artist nudge (default for song dislikes); full: full update."},
+    "note": {"type": "string", "maxLength": 300,
+             "description": "Short natural-language preference note remembered for future LLM co-reasoning."},
+    "idempotency_key": {"type": "string", "maxLength": 120,
+                        "description": "Optional deduplication key so retrying the same feedback never double-counts."},
+    "request_id": {"type": "string", "maxLength": 80,
+                   "description": "Optional recommendation request_id linking this feedback/exposure to its batch."},
+    "impression_id": {"type": "string", "maxLength": 80,
+                      "description": "Optional per-item impression_id from recommend_music linking feedback to exact exposure."},
+    "source_agent": {"type": "string", "maxLength": 60,
+                     "description": "Optional calling agent identifier (e.g. chatgpt, gemini, claude, muse, dot)."},
+    "source_channel": {"type": "string", "maxLength": 40,
+                       "description": "Optional retrieval channel attribution."},
+    "event_origin": {"type": "string", "enum": sorted(_EVENT_ORIGINS),
+                     "description": "Audit origin (user_explicit, user_skip, user_complete, user_repeat, user_save, agent_judgment, system_cleanup, playlist_rotation)."},
+}
 
 TOOLS = [
     {"name": "search_song", "description": "Search songs by keyword. Returns a list of matching songs with IDs.",
@@ -3755,6 +3774,13 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"},
                      "confirm": {"type": "boolean", "default": False, "description": "True confirms permanent deletion"}},
                      "required": ["playlist_id"]}},
+    _tool_spec("update_playlist_privacy", "Switch an owned playlist between public (privacy=0 / public=true) "
+               "and private (privacy=10 / public=false). Note: NetEase always allows private->public; "
+               "public->private depends on NetEase backend policy for that playlist.", {
+                   "playlist_id": {"type": "integer", "minimum": 1, "description": "Owned playlist ID"},
+                   "privacy": {"type": "integer", "enum": [0, 10], "description": "0=public, 10=private"},
+                   "public": {"type": "boolean", "description": "Alternative to privacy: true=public, false=private"},
+               }, ("playlist_id",)),
     {"name": "dedupe_playlist", "description": "Remove repeated song IDs from a playlist, keeping the first occurrence.",
      "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}}, "required": ["playlist_id"]}},
     {"name": "move_playlist_tracks", "description": "Move songs before/after an anchor song, or append them to the end. Omit both anchors to append.",
@@ -3806,19 +3832,187 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"artist_id": {"type": "integer", "description": "Artist ID"}}, "required": ["artist_id"]}},
     {"name": "get_personal_fm", "description": "Get personal FM recommendations (algorithmically curated).",
      "inputSchema": {"type": "object", "properties": {}}},
-    _tool_spec("recommend_music", "Explainably recommend and deduplicate tracks using plays, red hearts, daily "
-               "recommendations and similar songs. Includes an observed preference profile. "
-               "Use explore for broader discovery or supply a NetEase category, such as 爵士.", {
+    _tool_spec("recommend_music", "LLM-oriented music recommendation decision infrastructure (v4.0). Combines "
+               "7 recall channels with structured candidate_evidence (unified song identity, per-channel retrieval_evidence "
+               "with rank/raw_score/seed/playlist_id/co_occurrence, 8-state listening_evidence, provenance-tagged "
+               "music_features, preference_evidence, exposure_history, and ranking/MMR notes), Top-K candidate relations, "
+               "session_context, and decision_context brief. Supports evidence_level ('compact'|'standard'|'verbose') to "
+               "control token budget, plus steering constraints (moods, styles, tempo, tempo_range, languages, decades, "
+               "focus_artists, avoid_artists, exclude_recent_exposures, llm_candidates).", {
                    "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
                    "seed_song_id": {"type": "integer", "minimum": 1},
+                   "seed_song_ids": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1, "maxItems": 5,
+                                     "description": "Optional multiple seed song IDs chosen by the user or calling LLM."},
                    "include_heard": {"type": "boolean", "default": False},
-                   "mode": {"type": "string", "enum": ["balanced", "explore"], "default": "balanced"},
-                   "genre": {"type": "string", "maxLength": 40},
+                   "track_impressions": {"type": "boolean", "default": True,
+                                         "description": "Set false during agent evaluation/testing or multi-pass "
+                                                        "candidate gathering so neither exposure ledger nor cooldowns advance."},
+                   "evidence_level": {"type": "string", "enum": sorted(_EVIDENCE_LEVELS), "default": "standard",
+                                      "description": "compact=minimal summary; standard=full candidate_evidence on picks + Top-3 relations; verbose=full evidence on candidate_pool + full relation matrix + session events."},
+                   "include_session_context": {"type": "boolean",
+                                               "description": "Include recent listening session analysis (default true for standard/verbose)."},
+                   "include_relations": {"type": "boolean",
+                                         "description": "Include Top-K candidate musical relations and cluster/bridge summary (default true for standard/verbose)."},
+                   "include_exposure_history": {"type": "boolean",
+                                                "description": "Include prior exposure & feedback history per candidate (default true for standard/verbose)."},
+                   "exclude_recent_exposures": {"type": "boolean", "default": False,
+                                                "description": "Hard-exclude songs shown within the last 72h that remain unrated."},
+                   "mode": {"type": "string", "enum": ["familiar", "balanced", "explore"], "default": "balanced"},
+                   "novelty": {"type": "number", "minimum": 0, "maximum": 1,
+                               "description": "0=stay close to familiar taste, 1=maximize discovery & new artists."},
+                   "wildcard_slots": {"type": "integer", "minimum": 0, "maximum": 5,
+                                      "description": "Explicit quota of out-of-circle wildcard picks (default: 0 familiar, 1-2 balanced, 1/3 explore)."},
+                   "genre": {"type": "string", "maxLength": 40,
+                             "description": "NetEase playlist category such as 爵士, 电子, 民谣, 摇滚."},
+                   "styles": {"type": "array", "items": {"type": "string", "maxLength": 40}, "maxItems": 5,
+                              "description": "Target music styles/subgenres (e.g. 旋律说唱, Alternative R&B, Midwest Emo)."},
+                   "moods": {"type": "array", "items": {"type": "string", "maxLength": 24}, "maxItems": 5,
+                             "description": "Target mood/vibe tags inferred from the conversation (e.g. 安静, 治愈, 夜晚)."},
+                   "languages": {"type": "array", "items": {"type": "string", "maxLength": 24}, "maxItems": 3,
+                                 "description": "Preferred vocal/music languages (e.g. 日语, 英语, 国语, 纯音乐)."},
+                   "decades": {"type": "array", "items": {"type": "string", "pattern": "^[12][0-9]{2}0s$"}, "maxItems": 4,
+                               "description": "Preferred release decades (e.g. 1990s, 2000s, 2020s)."},
+                   "tempo": {"type": "string", "enum": list(_TEMPO_BANDS),
+                             "description": "Target tempo band: slow (<92 BPM), medium (88-128), or fast (>122)."},
+                   "tempo_range": {"type": "array", "items": {"type": "number", "minimum": 30, "maximum": 250},
+                                   "minItems": 2, "maxItems": 2,
+                                   "description": "Optional explicit [min_bpm, max_bpm] range (e.g. [75, 115])."},
+                   "focus_artists": {"type": "array", "items": {"type": "string", "maxLength": 60}, "maxItems": 5,
+                                     "description": "Artists to prioritize and sample around."},
+                   "avoid_artists": {"type": "array", "items": {"type": "string", "maxLength": 60}, "maxItems": 10,
+                                     "description": "Artists to exclude from this recommendation."},
+                   "source_agent": {"type": "string", "maxLength": 60,
+                                    "description": "Optional calling agent identifier logged on the recommendation batch."},
+                   "strategy_variant": {"type": "string", "enum": sorted(_STRATEGY_VARIANTS),
+                                        "description": "Experiment arm tag: mcp_raw, llm_reranked, or llm_curated."},
+                   "llm_candidates": {
+                       "type": "array", "maxItems": 15,
+                       "description": "Optional songs proposed by the calling LLM (resolve IDs with search_song first) "
+                                      "to verify against heard history/blocks and fuse with NetEase recall.",
+                       "items": {
+                           "type": "object",
+                           "properties": {
+                               "song_id": {"type": "integer", "minimum": 1},
+                               "reason": {"type": "string", "maxLength": 240},
+                               "confidence": {"type": "number", "minimum": 0.5, "maximum": 1.5, "default": 1.0},
+                           },
+                           "required": ["song_id"],
+                       },
+                   },
+                   "feedback": {
+                       "type": "array", "maxItems": 30,
+                       "description": "Optional batch of structured user ratings/feedback to apply to the bandit "
+                                      "before computing this recommendation (requires netease.write).",
+                       "items": {"type": "object", "properties": _FEEDBACK_ITEM_PROPS},
+                   },
+                   "candidate_pool_size": {"type": "integer", "minimum": 0, "maximum": 40,
+                                           "description": "Number of extra scored runners-up (default: 0 compact, 8 standard, 20 verbose)."},
+               }, read_only=False),
+    _tool_spec("record_recommendation_feedback", "Record single/batch structured user taste feedback, exposure "
+               "lifecycle events (delivered/impression/audition), or historical corrections (correct_feedback_id). "
+               "Links feedback to request_id/impression_id/source_agent/event_origin, deduplicates replays within 24h, "
+               "and cleanly rebuilds bandit state on revisions or corrections.", {
+                   **_FEEDBACK_ITEM_PROPS,
+                   "batch_id": {"type": "string", "maxLength": 80,
+                                "description": "Optional batch identifier (e.g. '2026-12-04-batch3') for idempotent replay safety."},
+                   "correct_feedback_id": {"type": "integer", "minimum": 1,
+                                           "description": "Historical feedback_id to correct or delete (rebuilds bandit deterministically)."},
+                   "delete": {"type": "boolean", "default": False,
+                              "description": "Used with correct_feedback_id to delete an erroneous historical feedback row."},
+                   "items": {
+                       "type": "array", "minItems": 1, "maxItems": 30,
+                       "description": "Batch of structured feedback entries (e.g. all 10 reviewed tracks in one call).",
+                       "items": {"type": "object", "properties": _FEEDBACK_ITEM_PROPS},
+                   },
+               }),
+    _tool_spec("get_taste_memory", "Inspect the user's evolving recommendation memory: time-decayed bandit channel "
+               "weights, learned favorite/disliked styles, moods, artists, languages, decades, blocked items, "
+               "recent taste notes, feedback counts, and quality_metrics (hit rate, conversion rate, style coverage, "
+               "and chronological prequential offline_eval AUC). Call before curating or steering recommendations.", {
+                   "top": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+                   "include_recent_feedback": {"type": "boolean", "default": True},
+               }, read_only=True),
+    _tool_spec("get_candidate_evidence", "Read full structured candidate_evidence by song_id/song_ids, request_id, "
+               "or recommendation_batch_id: unified song identity (canonical_id, version_tag, aliases, honest ISRC), "
+               "stored retrieval_evidence, 8-state listening_evidence with search_coverage and negative_match_confidence, "
+               "provenance/trust-tier music_features, preference_evidence, exposure_history, and optional relations.", {
+                   "song_id": {"type": "integer", "minimum": 1},
+                   "song_ids": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1, "maxItems": 20},
+                   "request_id": {"type": "string", "maxLength": 80},
+                   "recommendation_batch_id": {"type": "string", "maxLength": 80},
+                   "include_relations": {"type": "boolean", "default": True},
+               }, read_only=True),
+    _tool_spec("get_listening_evidence", "Read explainable multi-tier listening match evidence for 1-30 song IDs "
+               "(exact_id, isrc_match, canonical_match, title_artist_match, version_match, probable_match, unheard, "
+               "unknown) with confidence, matched track, play_count, last_played_at, liked, owned playlists, and version consistency.", {
+                   "song_id": {"type": "integer", "minimum": 1},
+                   "song_ids": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1, "maxItems": 30},
+               }, read_only=True),
+    _tool_spec("get_recommendation_history", "Query historical recommendation batches and exposure lifecycle ledger "
+               "(candidate/generated/delivered/impression/played/feedback) with linked feedback, repeat exposure counts, "
+               "unrated_only filtering, time bounds, and pagination.", {
+                   "since": {"type": "string", "description": "Unix timestamp or ISO-8601 start time."},
+                   "until": {"type": "string", "description": "Unix timestamp or ISO-8601 end time."},
+                   "song_id": {"type": "integer", "minimum": 1},
+                   "request_id": {"type": "string", "maxLength": 80},
+                   "batch_id": {"type": "string", "maxLength": 80},
+                   "stage": {"type": "string", "enum": list(_EXPOSURE_STAGES)},
+                   "unrated_only": {"type": "boolean", "default": False},
+                   "include_candidates": {"type": "boolean", "default": False},
+                   "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                   "offset": {"type": "integer", "minimum": 0, "default": 0},
+               }, read_only=True),
+    _tool_spec("get_feedback_history", "Query the full feedback audit ledger with feedback_id, request_id, "
+               "impression_id, action, rating, scope, reason_tags, note, source_agent, source_channel, origin, "
+               "event_origin, and pagination.", {
+                   "since": {"type": "string", "description": "Unix timestamp or ISO-8601 start time."},
+                   "until": {"type": "string", "description": "Unix timestamp or ISO-8601 end time."},
+                   "song_id": {"type": "integer", "minimum": 1},
+                   "request_id": {"type": "string", "maxLength": 80},
+                   "impression_id": {"type": "string", "maxLength": 80},
+                   "action": {"type": "string", "enum": sorted(_FEEDBACK_WEIGHTS)},
+                   "origin": {"type": "string", "enum": ["explicit", "implicit"]},
+                   "event_origin": {"type": "string", "enum": sorted(_EVENT_ORIGINS)},
+                   "source_agent": {"type": "string", "maxLength": 60},
+                   "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+                   "offset": {"type": "integer", "minimum": 0, "default": 0},
+               }, read_only=True),
+    _tool_spec("get_listening_sessions", "Analyze recent chronological listening sessions (combining measured local "
+               "playback and NetEase recent snapshots without fabricating play durations), including in-session style "
+               "transitions, skip_status, completion_ratio, and conservative confidence-tagged session context.", {
+                   "since": {"type": "string", "description": "Unix timestamp or ISO-8601 start time."},
+                   "until": {"type": "string", "description": "Unix timestamp or ISO-8601 end time."},
+                   "gap_minutes": {"type": "integer", "minimum": 5, "maximum": 120, "default": 30},
+                   "include_events": {"type": "boolean", "default": True},
+                   "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+                   "offset": {"type": "integer", "minimum": 0, "default": 0},
+               }, read_only=True),
+    _tool_spec("get_candidate_relations", "Compute Top-K or full pairwise musical relations (same_artist, same_album, "
+               "same_genre, same_subgenre, similar_mood, similar_features, similar_song_link, recording_version) and "
+               "diversity/cluster/bridge summary for song_ids, a request_id, or a recommendation_batch_id.", {
+                   "song_ids": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 2, "maxItems": 40},
+                   "request_id": {"type": "string", "maxLength": 80},
+                   "recommendation_batch_id": {"type": "string", "maxLength": 80},
+                   "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+                   "full_matrix": {"type": "boolean", "default": False},
+               }, read_only=True),
+    _tool_spec("get_user_taste_profile", "Read the unified long-term, short-term, explicit & implicit user taste "
+               "profile (4-layer stratified styles/moods/languages/decades/BPM, rising artists, learned preferences, "
+               "recent sessions summary, and 11-metric offline evaluation + strategy variant comparison).", {
+                   "top": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+                   "include_sessions": {"type": "boolean", "default": True},
+                   "include_offline_eval": {"type": "boolean", "default": True},
+                   "include_recent_feedback": {"type": "boolean", "default": True},
                }, read_only=True),
     _tool_spec("save_recommendations", "Save explicitly selected song IDs to an owned playlist, skipping duplicates. "
-               "Provide an existing playlist_id or a name to create a private playlist.", {
+               "Provide an existing playlist_id or a name to create a private playlist. Records neutral delivery "
+               "exposure by default (deduped within 5 minutes) instead of prematurely inflating taste weights.", {
                    "song_ids": dict(_PLAYER_IDS, minItems=1), "playlist_id": {"type": "integer", "minimum": 1},
                    "name": {"type": "string", "maxLength": 100},
+                   "endorse": {"type": "boolean", "default": False,
+                               "description": "Set true only if the user already likes/endorses these songs (+0.6 save boost)."},
+                   "track_impressions": {"type": "boolean", "default": True,
+                                         "description": "Record saved tracks as delivered user exposures (default true)."},
                }, ("song_ids",)),
     {"name": "get_liked_songs", "description": "Get liked (red-heart) songs; by default includes track details. Use offset/limit to page.",
      "inputSchema": {"type": "object", "properties": {"offset": {"type": "integer", "description": "Start offset (default 0)"}, "limit": {"type": "integer", "description": "Max songs (1-500, default 100)"}, "details": {"type": "boolean", "description": "Include title/artist/album (default true)"}}}},
@@ -3921,6 +4115,7 @@ TOOL_DISPATCH = {
     "reorder_playlist_tracks": reorder_playlist_tracks,
     "rename_playlist": rename_playlist,
     "update_playlist_cover": update_playlist_cover,
+    "update_playlist_privacy": update_playlist_privacy,
     "delete_playlist": delete_playlist,
     "dedupe_playlist": dedupe_playlist,
     "move_playlist_tracks": move_playlist_tracks,
@@ -3941,6 +4136,15 @@ TOOL_DISPATCH = {
     "get_artist_similar": get_artist_similar,
     "get_personal_fm": get_personal_fm,
     "recommend_music": recommend_music,
+    "record_recommendation_feedback": record_recommendation_feedback,
+    "get_taste_memory": get_taste_memory,
+    "get_candidate_evidence": get_candidate_evidence,
+    "get_listening_evidence": get_listening_evidence,
+    "get_recommendation_history": get_recommendation_history,
+    "get_feedback_history": get_feedback_history,
+    "get_listening_sessions": get_listening_sessions,
+    "get_candidate_relations": get_candidate_relations,
+    "get_user_taste_profile": get_user_taste_profile,
     "save_recommendations": save_recommendations,
     "get_liked_songs": get_liked_songs,
     "account_status": account_status,
@@ -3972,7 +4176,7 @@ WRITE_TOOLS = frozenset({
     "update_playlist_description", "reorder_playlist_tracks", "rename_playlist",
     "delete_playlist", "dedupe_playlist", "move_playlist_tracks",
     "sort_playlist_tracks", "merge_playlists", "send_private_message",
-    "update_playlist_cover", "save_recommendations",
+    "update_playlist_cover", "update_playlist_privacy", "save_recommendations", "record_recommendation_feedback",
     "play_song", "pause_song", "resume_song", "next_song", "previous_song",
     "stop_song", "seek_song", "set_volume", "queue_songs", "set_playback_mode",
     "follow_user", "follow_artist", "subscribe_playlist", "share_music", "post_comment",
@@ -3984,8 +4188,8 @@ WRITE_TOOLS = frozenset({
 # --- MCP protocol ---
 # Streamable HTTP (POST /mcp) is the main transport. The older HTTP+SSE pair
 # (GET /sse + POST /message) is kept for clients that still use it.
-SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
+SUPPORTED_PROTOCOL_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+LATEST_PROTOCOL_VERSION = "2025-11-25"
 MAX_BODY_BYTES = 1 << 20
 
 _sessions = {}          # Mcp-Session-Id -> {"version": str, "created": float}
@@ -4022,17 +4226,26 @@ def call_tool(name, arguments, auth=None):
     logger.info(f"Tool call: {name}")
     if REMOTE_PLAYBACK is not None and is_playback_call(name, arguments):
         try:
-            return REMOTE_PLAYBACK.call(name, arguments)
+            bridged = REMOTE_PLAYBACK.call(name, arguments)
         except BridgeError as error:
             payload = {"target": arguments.get("target", "macos"), "playback_host": "paired_mac",
                        "error": str(error)}
             return {"isError": True, "content": [{"type": "text", "text": json.dumps(payload)}]}
+        if name == "play_song" and not bridged.get("isError"):
+            played = _object(_object(bridged.get("structuredContent")).get("track")).get("song_id")
+            if played is not None:
+                _record_implicit_action(_CORE_REF, "audition", [played])
+        return bridged
     try:
-        tool_result = handler(arguments)
+        if name == "recommend_music":
+            can_write_fb = tool_permission_error("record_recommendation_feedback", auth) is None
+            tool_result = handler(arguments, allow_feedback_write=can_write_fb)
+        else:
+            tool_result = handler(arguments)
     except Exception as e:
         logger.error(f"Tool error [{name}]: {type(e).__name__}: {e}")
         return {"content": [{"type": "text", "text": json.dumps({"error": str(e)}, ensure_ascii=False)}], "isError": True}
-    result = {"content": [{"type": "text", "text": json.dumps(tool_result, ensure_ascii=False)}]}
+    result = {"content": [{"type": "text", "text": json.dumps(tool_result, ensure_ascii=False, separators=(",", ":"))}]}
     if isinstance(tool_result, dict) and "error" in tool_result:
         result["isError"] = True
     elif name in _PLAYBACK_ARTWORK_TOOLS:
@@ -4040,6 +4253,10 @@ def call_tool(name, arguments, auth=None):
         cover = _playback_cover_content(_object(tool_result.get("track")))
         if cover:
             result["content"].append(cover)
+        if name == "play_song":
+            played = _object(tool_result.get("track")).get("song_id")
+            if played is not None:
+                _record_implicit_action(_CORE_REF, "audition", [played])
     return result
 
 def handle_rpc(message, auth=None):
@@ -4065,6 +4282,19 @@ def handle_rpc(message, auth=None):
                   "instructions": (
                       "Read the user's NetEase Cloud Music account: playlists, listening history, "
                       "liked songs, Private Radar, recommendations, lyrics and playable URLs. "
+                      "For personalized discovery, treat MCP as your music decision-data engine: call "
+                      "recommend_music (with evidence_level='compact'|'standard'|'verbose', plus optional "
+                      "styles, moods, tempo, tempo_range, decades, languages, focus_artists, avoid_artists, "
+                      "exclude_recent_exposures, novelty, wildcard_slots, seed_song_ids, or verified llm_candidates), "
+                      "inspect each candidate's structured evidence (retrieval_evidence, listening_evidence, "
+                      "provenance-tagged music_features, preference_evidence, exposure_history, relations) and "
+                      "decision_context before re-ranking or curating final playlists. Query deeper details on demand "
+                      "via get_candidate_evidence, get_listening_evidence, get_candidate_relations, "
+                      "get_listening_sessions, get_recommendation_history, get_feedback_history, and "
+                      "get_user_taste_profile. Keep track_impressions=false during tests or multi-pass candidate "
+                      "gathering, log final delivered picks with action='delivered'|'impression', and sync all user "
+                      "ratings immediately via record_recommendation_feedback (linking request_id/impression_id and "
+                      "using scope='song'|'vibe'|'full'). "
                       "Playback defaults to the official NetEase Music app on " + mac_target +
                       "with mpv (mcp_host) as automatic fallback when the Mac app is unavailable or "
                       "when mpv-only options (queue_song_ids, non-standard level, start_paused, "
@@ -4233,8 +4463,13 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
         self.send_response(status)
         self._cors()
+        has_cc = False
         for k, v in (headers or {}).items():
+            if k.lower() == 'cache-control':
+                has_cc = True
             self.send_header(k, v)
+        if not has_cc:
+            self.send_header('Cache-Control', 'no-store')
         if data is not None:
             self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
