@@ -738,7 +738,7 @@ def compute_candidate_relations(items, *, top_k=3, full_matrix=False):
     return neighbors_by_id, summary
 
 
-def analyze_listening_sessions(raw_events, metadata_by_id, *, gap_seconds=1800.0):
+def analyze_listening_sessions(raw_events, metadata_by_id, *, gap_seconds=1800.0, owner=None):
     """Group chronological playback events into sessions without fabricating missing durations.
 
     Each input event dict should contain:
@@ -772,11 +772,14 @@ def analyze_listening_sessions(raw_events, metadata_by_id, *, gap_seconds=1800.0
             current = [ev]
     groups.append(current)
 
+    owner_prefix = f"{owner}:" if owner is not None and str(owner) != "" else ""
     sessions = []
     for grp in groups:
         start_ts = float(grp[0]["event_timestamp"])
         end_ts = float(grp[-1]["event_timestamp"])
-        sess_hash = hashlib.sha256(f"{int(start_ts)}:{len(grp)}:{grp[0]['song_id']}".encode("ascii")).hexdigest()[:12]
+        sess_hash = hashlib.sha256(
+            f"{owner_prefix}{int(start_ts)}:{len(grp)}:{grp[0]['song_id']}".encode("utf-8")
+        ).hexdigest()[:12]
         session_id = f"sess_{sess_hash}"
 
         song_counts = Counter(ev["song_id"] for ev in grp)

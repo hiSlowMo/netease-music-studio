@@ -116,8 +116,8 @@ _HIGH_ENERGY_STYLES = frozenset({"重金属", "金属", "朋克", "硬摇滚", "
 _BROAD_MACRO_STYLES = frozenset({"流行", "摇滚", "嘻哈说唱", "说唱", "电子", "民谣", "r&b", "轻音乐", "另类/独立", "原声带"})
 
 _CLASSICAL_HINTS = (
-    "古典", "钢琴曲", "交响", "奏鸣曲", "协奏曲", "巴赫", "莫扎特", "肖邦", "贝多芬", "哥德堡",
-    "glenn gould", "bach", "mozart", "chopin", "beethoven", "debussy", "classical",
+    "古典", "钢琴曲", "交响", "奏鸣曲", "协奏曲", "巴赫", "莫扎特", "肖邦", "贝多芬",
+    "bach", "mozart", "chopin", "beethoven", "debussy", "classical",
 )
 
 _TAG_CONCEPT_KEYWORDS = (
@@ -253,6 +253,24 @@ def invalidate_owned_library_cache():
     """Clear cached owned-playlist IDs/titles after any local playlist mutation."""
     with _OWNED_LIBRARY_LOCK:
         _OWNED_LIBRARY_CACHE.clear()
+
+
+def invalidate_account_caches():
+    """Clear all in-memory per-account caches when switching or reloading credentials."""
+    with _OWNED_LIBRARY_LOCK:
+        _OWNED_LIBRARY_CACHE.clear()
+    with _LIKED_DETAILS_LOCK:
+        _LIKED_DETAILS_CACHE.clear()
+
+
+def _resolve_account_identity(core):
+    """Resolve (uid, verified_owner, has_account_context), preferring verified cookie UID over NETEASE_UID."""
+    has_cookie = bool(core._parse_cookie(core.current_cookie()).get("MUSIC_U"))
+    raw_uid = core.get_uid()
+    has_account_context = bool(raw_uid or has_cookie)
+    verified_owner = core._verified_playback_uid() if has_account_context else None
+    uid = str(verified_owner) if verified_owner is not None else raw_uid
+    return uid, verified_owner, has_account_context
 
 
 def _is_non_music_audio(title="", artists=(), album="", playlist_name="", *,
@@ -465,9 +483,9 @@ def _pick_exploration_genres(profile, bandit_styles, bandit_tags=None, cooldowns
         if not any(genre.casefold() in style or _style_family(genre) == _style_family(style) for style in known)
     ]
     if not unexplored:
-        # If the user's taste already covers all core categories, rotate among non-classical categories
-        # weighted by cooldown so exploration never stalls.
-        unexplored = [g for g in DISCOVERY_GENRES if g != "古典"]
+        # If the user's taste already covers all core categories, rotate across all discovery
+        # categories weighted by Bandit feedback and cooldown so exploration never stalls.
+        unexplored = list(DISCOVERY_GENRES)
 
     def genre_penalty(genre):
         g_low = genre.casefold()
@@ -495,8 +513,6 @@ def _pick_exploration_genres(profile, bandit_styles, bandit_tags=None, cooldowns
         idx, genre = item
         gp = genre_penalty(genre)
         base = 0.14 if gp is None else (gp[0] + 0.35 * gp[1])
-        if genre == "古典":
-            base -= 0.45
         cd = cooldown_map.get(genre)
         if cd:
             age = max(0.0, now_ts - float(cd.get("last_explored_at", 0.0)))
@@ -1657,10 +1673,9 @@ def recommend_music(core, params, *, similar_only=False, exclude_ids=(), allow_f
     explicit_seed_set = set(explicit_seeds)
 
     generation = core._account_cache_generation()
-    uid = core.get_uid()
+    uid, verified_owner, has_account_context = _resolve_account_identity(core)
     if not uid and not explicit_seeds and genre is None and not llm_candidates:
         return {"error": "Cannot determine user ID (MUSIC_U missing or expired?)"}
-    has_account_context = bool(uid or core._parse_cookie(core.current_cookie()).get("MUSIC_U"))
     now = time.time()
     day_bucket = int(now // 86400)
     request_id = f"req_{uuid.uuid4().hex[:12]}"
@@ -1680,7 +1695,6 @@ def recommend_music(core, params, *, similar_only=False, exclude_ids=(), allow_f
         "recent": recent_records is not None,
     }
 
-    verified_owner = core._verified_playback_uid() if has_account_context else None
     local_ids, local_limited = [], False
     implicit_updates = {"converted_songs": [], "skipped_songs": [], "audited_songs": [], "ignored_songs": []}
     memory = {
@@ -2392,7 +2406,7 @@ def recommend_music(core, params, *, similar_only=False, exclude_ids=(), allow_f
                     filtered_non_music.add(sid)
                 continue
             if genre is None:
-                if not wants_classical:
+                if not wants_classical and cat_name != "古典":
                     haystack = " ".join((
                         str(name or ""),
                         str(song.get("name") or ""),
@@ -2688,7 +2702,7 @@ def recommend_music(core, params, *, similar_only=False, exclude_ids=(), allow_f
         ]
         if missing_sess_meta:
             sess_meta.update(core.MUSIC_METADATA.get_many(core._CORE_REF, list(dict.fromkeys(missing_sess_meta))[:15]))
-        sessions = analyze_listening_sessions(raw_sess_events, sess_meta)
+        sessions = analyze_listening_sessions(raw_sess_events, sess_meta, owner=verified_owner)
         if sessions:
             latest = sessions[0]
             session_context = {
@@ -3514,8 +3528,7 @@ def _parse_song_id_query(core, params, *, max_items=20, min_items=1):
 def _load_history_snapshot(core):
     """Read-only helper collecting user history + owned library + local listening summary."""
     generation = core._account_cache_generation()
-    uid = core.get_uid()
-    has_account_context = bool(uid or core._parse_cookie(core.current_cookie()).get("MUSIC_U"))
+    uid, verified_owner, has_account_context = _resolve_account_identity(core)
     now = time.time()
 
     weekly_records = all_time_records = liked_ids = None
@@ -3532,7 +3545,6 @@ def _load_history_snapshot(core):
     }
     taste = _compute_taste_weights(core, weekly_records, all_time_records, recent_records, now)
 
-    verified_owner = core._verified_playback_uid() if has_account_context else None
     local_listening_map = {}
     if verified_owner is not None and os.path.isfile(core.MUSIC_STATE.path):
         try:
@@ -3867,7 +3879,7 @@ def get_listening_sessions(core, params):
     raw_events = _build_session_events(core, owner, recent_records, since=since, until=until, limit=200)
     uniq_ids = list(dict.fromkeys(ev["song_id"] for ev in raw_events))[:40]
     meta_by_id = core.MUSIC_METADATA.get_many(core._CORE_REF, uniq_ids) if uniq_ids else {}
-    all_sessions = analyze_listening_sessions(raw_events, meta_by_id, gap_seconds=gap_minutes * 60.0)
+    all_sessions = analyze_listening_sessions(raw_events, meta_by_id, gap_seconds=gap_minutes * 60.0, owner=owner)
 
     total = len(all_sessions)
     page = all_sessions[offset: offset + limit]
@@ -4081,7 +4093,7 @@ def get_user_taste_profile(core, params):
         out["recent_feedback"] = memory["recent_feedback"]
     if include_sessions and snap["recent_records"]:
         raw_ev = _build_session_events(core, owner, snap["recent_records"], limit=80)
-        sessions = analyze_listening_sessions(raw_ev, profile_meta)
+        sessions = analyze_listening_sessions(raw_ev, profile_meta, owner=owner)
         out["recent_sessions_summary"] = [
             {k: v for k, v in s.items() if k != "events"} for s in sessions[:5]
         ]

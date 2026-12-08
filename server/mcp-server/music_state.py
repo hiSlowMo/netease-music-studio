@@ -289,8 +289,8 @@ _STATE_SCHEMA = """
     CREATE INDEX IF NOT EXISTS song_entities_canonical ON song_entities(canonical_id);
     CREATE INDEX IF NOT EXISTS song_entities_isrc ON song_entities(isrc);
     CREATE TABLE IF NOT EXISTS listening_sessions (
-        session_id TEXT PRIMARY KEY,
         owner TEXT NOT NULL,
+        session_id TEXT NOT NULL,
         started_at REAL NOT NULL,
         ended_at REAL NOT NULL,
         track_count INTEGER NOT NULL DEFAULT 0,
@@ -300,7 +300,8 @@ _STATE_SCHEMA = """
         context_label TEXT,
         context_confidence REAL,
         events_json TEXT,
-        updated_at REAL NOT NULL
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (owner, session_id)
     );
     CREATE INDEX IF NOT EXISTS listening_sessions_owner_time ON listening_sessions(owner, started_at DESC);
     CREATE TABLE IF NOT EXISTS rec_experiment_arms (
@@ -422,6 +423,44 @@ class MusicState:
                     for col_name, col_def in migrations:
                         if col_name not in existing_cols:
                             conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
+                sess_info = conn.execute("PRAGMA table_info(listening_sessions)").fetchall()
+                sess_pk = {row[1] for row in sess_info if row[5] > 0}
+                if sess_info and sess_pk != {"owner", "session_id"}:
+                    with conn:
+                        conn.execute("DROP TABLE IF EXISTS listening_sessions_new")
+                        conn.execute("""
+                            CREATE TABLE listening_sessions_new (
+                                owner TEXT NOT NULL,
+                                session_id TEXT NOT NULL,
+                                started_at REAL NOT NULL,
+                                ended_at REAL NOT NULL,
+                                track_count INTEGER NOT NULL DEFAULT 0,
+                                measured_count INTEGER NOT NULL DEFAULT 0,
+                                dominant_styles_json TEXT,
+                                transition_json TEXT,
+                                context_label TEXT,
+                                context_confidence REAL,
+                                events_json TEXT,
+                                updated_at REAL NOT NULL,
+                                PRIMARY KEY (owner, session_id)
+                            )
+                        """)
+                        conn.execute("""
+                            INSERT OR REPLACE INTO listening_sessions_new
+                                (owner, session_id, started_at, ended_at, track_count, measured_count,
+                                 dominant_styles_json, transition_json, context_label, context_confidence,
+                                 events_json, updated_at)
+                            SELECT owner, session_id, started_at, ended_at, track_count, measured_count,
+                                   dominant_styles_json, transition_json, context_label, context_confidence,
+                                   events_json, updated_at
+                            FROM listening_sessions
+                        """)
+                        conn.execute("DROP TABLE listening_sessions")
+                        conn.execute("ALTER TABLE listening_sessions_new RENAME TO listening_sessions")
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS listening_sessions_owner_time "
+                            "ON listening_sessions(owner, started_at DESC)"
+                        )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS rec_feedback_owner_idem ON rec_feedback(owner, idempotency_key)"
                 )
@@ -2225,13 +2264,24 @@ class MusicState:
         with self.connect() as conn:
             for s in sessions:
                 conn.execute("""
-                    INSERT OR REPLACE INTO listening_sessions
-                        (session_id, owner, started_at, ended_at, track_count, measured_count,
+                    INSERT INTO listening_sessions
+                        (owner, session_id, started_at, ended_at, track_count, measured_count,
                          dominant_styles_json, transition_json, context_label, context_confidence,
                          events_json, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (owner, session_id) DO UPDATE SET
+                        started_at = excluded.started_at,
+                        ended_at = excluded.ended_at,
+                        track_count = excluded.track_count,
+                        measured_count = excluded.measured_count,
+                        dominant_styles_json = excluded.dominant_styles_json,
+                        transition_json = excluded.transition_json,
+                        context_label = excluded.context_label,
+                        context_confidence = excluded.context_confidence,
+                        events_json = excluded.events_json,
+                        updated_at = excluded.updated_at
                 """, (
-                    s["session_id"], owner, float(s["started_at"]), float(s["ended_at"]),
+                    owner, s["session_id"], float(s["started_at"]), float(s["ended_at"]),
                     int(s.get("track_count") or 0), int(s.get("measured_count") or 0),
                     json.dumps(s.get("dominant_styles") or [], ensure_ascii=False),
                     json.dumps(s.get("style_transition"), ensure_ascii=False) if s.get("style_transition") else None,

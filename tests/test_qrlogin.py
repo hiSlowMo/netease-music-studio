@@ -44,13 +44,14 @@ class QREncoderAndCookieTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env_path = os.path.join(tmp, ".env")
             with open(env_path, "w", encoding="utf-8") as f:
-                f.write("# comment\nNETEASE_COOKIE=MUSIC_U=old\nNETEASE_CSRF=stale_csrf\nMCP_AUTH_TOKEN=keepme\n")
+                f.write("# comment\nNETEASE_COOKIE=MUSIC_U=old\nNETEASE_CSRF=stale_csrf\nNETEASE_UID=1000001\nMCP_AUTH_TOKEN=keepme\n")
             qrlogin.save_cookie_to_env(env_path, "MUSIC_U=new_u; __csrf=new_csrf")
             with open(env_path, encoding="utf-8") as f:
                 text = f.read()
             self.assertIn("# comment\n", text)
             self.assertIn("NETEASE_COOKIE=MUSIC_U=new_u; __csrf=new_csrf\n", text)
             self.assertNotIn("NETEASE_CSRF=stale_csrf", text)
+            self.assertNotIn("NETEASE_UID=", text)
             self.assertIn("MCP_AUTH_TOKEN=keepme\n", text)
             self.assertEqual(stat.S_IMODE(os.stat(env_path).st_mode), 0o600)
             # A key ending in __csrf is not the __csrf cookie; keep separate NETEASE_CSRF.

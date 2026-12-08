@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.0.2] - 2026-12-08
+
+### Fixed
+- **Multi-Account Switch Isolation (`NETEASE_UID` & Account Caches)**: `apply_netease_cookie()` now clears `NETEASE_UID` (module global + `os.environ`) alongside `_UID_CACHE`, `_VERIFIED_ACCOUNT`, `_STREAM_CACHE`, `_LYRIC_CACHE`, and recommender per-account caches (`invalidate_account_caches()` clearing `_OWNED_LIBRARY_CACHE` and `_LIKED_DETAILS_CACHE`), while `save_cookie_to_env()` drops stale `NETEASE_UID` entries from `.env`. In `recommender.py`, `_resolve_account_identity()` prefers the verified cookie UID over a potentially stale `NETEASE_UID`, and `_verified_account_identity()` no longer holds `_VERIFIED_ACCOUNT_LOCK` across network lookups.
+- **Per-Owner `listening_sessions` Primary Key & Migration**: Upgraded `listening_sessions` to `PRIMARY KEY (owner, session_id)` with `ON CONFLICT (owner, session_id) DO UPDATE`, added automatic lossless table migration in `MusicState._prepare()` for existing SQLite databases, and included `owner` in the `analyze_listening_sessions()` `session_id` hash.
+- **Bandit-Driven Exploration without Hardcoded Genre Bias**: Removed the hardcoded `-0.45` penalty and rotation exclusion on `"古典"` in `_pick_exploration_genres()`, cleaned developer-specific hints from `_CLASSICAL_HINTS`, and scoped implicit mood anti-classical-flooding to `cat_name != "古典"` so wildcard exploration of classical music works normally while per-user Bandit feedback governs suppression.
+- **Multi-UID Regression Suite**: Added `tests/test_multi_user_isolation.py` and expanded `tests/test_core.py` / `tests/test_qrlogin.py` verifying feedback/block/fatigue isolation, cold-start behavior, hot account switching, `listening_sessions` legacy PK migration, offline evaluation isolation, and Bandit-driven genre exploration.
+
 ## [5.0.1] - 2026-12-04
 
 ### Fixed

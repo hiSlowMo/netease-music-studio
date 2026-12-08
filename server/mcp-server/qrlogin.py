@@ -487,7 +487,7 @@ def merge_cookie_jar(existing_raw: str, updates: dict[str, str]) -> str:
 
 
 def save_cookie_to_env(env_path: str, cookie_str: str, csrf: str = "") -> str:
-    """Atomically update NETEASE_COOKIE (and reconcile NETEASE_CSRF) in .env with 0600 permissions."""
+    """Atomically update NETEASE_COOKIE (reconciling NETEASE_CSRF and dropping stale NETEASE_UID) in .env with 0600 permissions."""
     if not cookie_str or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in cookie_str):
         raise ValueError("invalid cookie value")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in csrf):
@@ -527,6 +527,10 @@ def save_cookie_to_env(env_path: str, cookie_str: str, csrf: str = "") -> str:
             if csrf and not cookie_has_csrf and not wrote_csrf:
                 new_lines.append(f"NETEASE_CSRF={csrf}")
                 wrote_csrf = True
+            continue
+        if key == "NETEASE_UID":
+            # Drop stale NETEASE_UID so switching accounts never pins a previous user's UID;
+            # server.get_uid() resolves and caches the active account's UID from the cookie.
             continue
         new_lines.append(line)
 

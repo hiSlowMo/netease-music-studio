@@ -67,6 +67,7 @@ from recommender import (
     get_recommendation_history as _get_recommendation_history_impl,
     get_taste_memory as _get_taste_memory_impl,
     get_user_taste_profile as _get_user_taste_profile_impl,
+    invalidate_account_caches as _invalidate_account_caches,
     invalidate_owned_library_cache as _invalidate_owned_library_cache,
     recommend_music as _recommend_music_impl,
     record_implicit_action as _record_implicit_action,
@@ -74,7 +75,7 @@ from recommender import (
 )
 from together.lyrics import lines_at, timed_lines
 
-VERSION = "5.0.1"
+VERSION = "5.0.2"
 
 # --- .env loading ---
 _DOTENV_PATH = None
@@ -302,8 +303,8 @@ def current_cookie():
 
 def apply_netease_cookie(cookie_str, csrf="", persist=True, env_path=None,
                          expected_generation=None):
-    """Hot-reload NETEASE_COOKIE in memory, clear cached UID/stream URLs, and save .env."""
-    global NETEASE_COOKIE, NETEASE_CSRF, _COOKIE_GENERATION
+    """Hot-reload NETEASE_COOKIE in memory, clear stale UID/account caches, and save .env."""
+    global NETEASE_COOKIE, NETEASE_CSRF, NETEASE_UID, _COOKIE_GENERATION
     cookie_str = (cookie_str or "").strip()
     csrf = (csrf or "").strip()
     if not cookie_str or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in cookie_str):
@@ -318,16 +319,23 @@ def apply_netease_cookie(cookie_str, csrf="", persist=True, env_path=None,
             raise RuntimeError("active cookie changed during refresh")
         NETEASE_COOKIE = cookie_str
         NETEASE_CSRF = next_csrf
+        NETEASE_UID = ""
         _COOKIE_GENERATION += 1
         os.environ["NETEASE_COOKIE"] = cookie_str
         if next_csrf:
             os.environ["NETEASE_CSRF"] = next_csrf
         else:
             os.environ.pop("NETEASE_CSRF", None)
+        os.environ.pop("NETEASE_UID", None)
         with _UID_CACHE_LOCK:
             _UID_CACHE.clear()
+        with _VERIFIED_ACCOUNT_LOCK:
+            _VERIFIED_ACCOUNT.clear()
         with _STREAM_CACHE_LOCK:
             _STREAM_CACHE.clear()
+        with _LYRIC_CACHE_LOCK:
+            _LYRIC_CACHE.clear()
+        _invalidate_account_caches()
         if persist:
             saved_path = save_cookie_to_env(env_path or resolve_env_path(), cookie_str, next_csrf)
     return saved_path
@@ -800,15 +808,12 @@ def get_uid():
     uid = _lookup_uid()
     if uid:
         with _COOKIE_STATE_LOCK:
-            if generation != _COOKIE_GENERATION:
-                current_uid = NETEASE_UID
-            else:
-                current_uid = None
-        if generation != _COOKIE_GENERATION:
-            return current_uid or _lookup_uid()
-        with _COOKIE_STATE_LOCK:
-            with _UID_CACHE_LOCK:
-                _UID_CACHE['uid'] = (generation, uid)
+            if generation == _COOKIE_GENERATION:
+                with _UID_CACHE_LOCK:
+                    _UID_CACHE['uid'] = (generation, uid)
+                return uid
+            current_uid = NETEASE_UID
+        return current_uid or _lookup_uid()
     return uid
 
 def _lookup_uid():
@@ -3103,10 +3108,17 @@ def _verified_account_identity():
         cached = _VERIFIED_ACCOUNT.get("identity")
         if cached and cached[0] == generation and cached[1] > now:
             uid = cached[2]
+            hit = True
         else:
-            with using_cookie(cookie, csrf):
-                uid = _positive_int(_lookup_uid())
-            _VERIFIED_ACCOUNT["identity"] = (generation, now + (300 if uid else 30), uid)
+            hit = False
+    if not hit:
+        with using_cookie(cookie, csrf):
+            uid = _positive_int(_lookup_uid())
+        with _COOKIE_STATE_LOCK:
+            if _COOKIE_GENERATION != generation:
+                return None
+            with _VERIFIED_ACCOUNT_LOCK:
+                _VERIFIED_ACCOUNT["identity"] = (generation, time.monotonic() + (300 if uid else 30), uid)
     if uid is None or _cookie_state()[2] != generation:
         return None
     return uid, generation

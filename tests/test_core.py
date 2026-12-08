@@ -1,5 +1,6 @@
 """Core tools and crypto. No network: NetEase calls are replaced with fakes."""
 import json
+import os
 import threading
 import unittest
 
@@ -201,10 +202,30 @@ class ToolTest(unittest.TestCase):
         # Primary caches were not polluted by using_cookie.
         self.assertEqual(s.get_uid(), '101')
         self.assertEqual(s.resolve_song_url(42)['url'], 'http://cdn.example/account_a.mp3')
-        # Hot-reloading the primary cookie invalidates both caches immediately.
-        s.apply_netease_cookie('MUSIC_U=account_b; __csrf=csrf_b', persist=False)
-        self.assertEqual(s.get_uid(), '202')
-        self.assertEqual(s.resolve_song_url(42)['url'], 'http://cdn.example/account_b.mp3')
+        # Hot-reloading the primary cookie invalidates all per-account caches and stale NETEASE_UID.
+        import recommender
+        old_uid_env = os.environ.get('NETEASE_UID')
+        try:
+            s.NETEASE_UID = '101'
+            os.environ['NETEASE_UID'] = '101'
+            s._VERIFIED_ACCOUNT['identity'] = (s._COOKIE_GENERATION, 9e9, 101)
+            s._LYRIC_CACHE[42] = (s._COOKIE_GENERATION, 9e9, {'lines': []})
+            recommender._OWNED_LIBRARY_CACHE[(s._COOKIE_GENERATION, '101')] = (9e9, (set(), {}, {}, True))
+            recommender._LIKED_DETAILS_CACHE[(s._COOKIE_GENERATION, '101', 1, (1,), (1,))] = (9e9, {})
+            s.apply_netease_cookie('MUSIC_U=account_b; __csrf=csrf_b', persist=False)
+            self.assertEqual(s.NETEASE_UID, '')
+            self.assertNotIn('NETEASE_UID', os.environ)
+            self.assertEqual(s._VERIFIED_ACCOUNT, {})
+            self.assertEqual(s._LYRIC_CACHE, {})
+            self.assertEqual(recommender._OWNED_LIBRARY_CACHE, {})
+            self.assertEqual(recommender._LIKED_DETAILS_CACHE, {})
+            self.assertEqual(s.get_uid(), '202')
+            self.assertEqual(s.resolve_song_url(42)['url'], 'http://cdn.example/account_b.mp3')
+        finally:
+            if old_uid_env is None:
+                os.environ.pop('NETEASE_UID', None)
+            else:
+                os.environ['NETEASE_UID'] = old_uid_env
 
     def test_uid_lookup_retries_outside_the_cookie_lock(self):
         s = load_server()
