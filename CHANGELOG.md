@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.1.0] - 2026-12-08
+
+### Added
+- **Unified Multi-Agent Feedback Sharing & Automatic Identity Attribution**:
+  - Added canonical agent slug normalization (`normalize_agent_name`: e.g. `openai-mcp`/`ChatGPT` → `chatgpt`, `codex-mcp-client` → `codex`, `claude-code`, `claude`, `gemini`, `dot`, `muse`, `cherry-studio`, `cursor`, `antigravity`).
+  - Server now automatically captures calling agent identity from `X-MCP-Agent` header, MCP `initialize` `clientInfo.name` (both Streamable HTTP and legacy SSE sessions), and OAuth 2.1 registered `client_name`, auto-attributing `source_agent` on `recommend_music`, `record_recommendation_feedback`, `save_recommendations`, `run_music_workflow`, `build_music_playlist`, and `play_song` whenever the caller omits it (explicit `source_agent` always wins).
+  - Propagated top-level `source_agent` into inline `recommend_music(feedback=...)` items, added optional `source_agent`/`request_id` on `save_recommendations` and `discover` workflows, and persisted rated catalog tracks into `song_entities` so every agent immediately sees human-readable song titles without extra NetEase lookups.
+- **Cross-Agent Conflict-Safe Deduplication & Non-Destructive Merging**:
+  - Added exposure-linked cross-agent deduplication on `(owner, song_id, impression_id|request_id)` even beyond 24h so backfilling an already-logged batch from a second agent never double-counts into the Bandit.
+  - Upgraded 24h same-verdict cross-agent feedback writes to preserve existing `reason_tags`, `note`, and explicit `scope` (union-merging new tags and combining distinct notes with `merged_with_existing: true`) instead of overwriting another agent's context, while real rating changes cleanly revise the row and report `previous_source_agent` / `previous_action` / `previous_rating`.
+- **Shared Memory Watermarks, Agent Contributions & Incremental Sync**:
+  - Surfaced `memory_sync` (`last_feedback_id`, `last_feedback_at`, `last_batch_at`, `last_active_agent`, `total_feedback_events`), `agent_contributions` (per-agent explicit/implicit/positive/negative/batch counts), `blocked_songs` details (with cached title/artist/note), `recent_batches` (with `unrated_count`), and enriched `recent_notes`/`recent_feedback` (with `feedback_id`, `source_agent`, `title`, `event_origin`) across `get_taste_memory`, `get_user_taste_profile`, and `recommend_music`'s `decision_context.shared_memory_sync` (including `recent_other_agent_notes` and `pending_unrated_batches`).
+  - Added `since_feedback_id` (ascending monotonic cursor + `latest_feedback_id`), `exclude_source_agent`, and cached song `title` enrichment to `get_feedback_history`, plus `source_agent` / `exclude_source_agent` filtering and nested `source_agent` on `get_recommendation_history`.
+  - Updated MCP `initialize` `instructions` with the unified multi-agent feedback sharing protocol and added `tests/test_multi_agent_sync.py`.
+
 ## [5.0.3] - 2026-12-08
 
 ### Security

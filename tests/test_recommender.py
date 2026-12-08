@@ -396,11 +396,13 @@ class AdaptiveRecommenderTest(unittest.TestCase):
         self.assertTrue(denied["isError"])
         ok = self.s.call_tool("recommend_music", {
             "limit": 2,
-            "feedback": [{"song_id": 1003, "rating": 1, "reason_tags": ["吵"]}],
+            "feedback": [{"song_id": 1003, "rating": 1, "reason_tags": ["吵", "刺耳"]}],
         }, write_scope)
         self.assertFalse(ok.get("isError", False))
         payload = json.loads(ok["content"][0]["text"])
         self.assertEqual(payload["feedback_applied"]["recorded_count"], 1)
+        self.assertTrue(payload["feedback_applied"]["results"][0].get("merged_with_existing"))
+        self.assertEqual(payload["feedback_applied"]["results"][0]["reason_tags"], ["实验", "吵", "刺耳"])
         self.assertEqual(payload["song_ids"][0], 1004)
 
     def test_single_audition_play_does_not_inflate_bandit_and_playlist_remove_stays_neutral(self):

@@ -3,10 +3,44 @@
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
 from contextlib import closing, contextmanager
+
+_AGENT_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_AGENT_ALIAS_RULES = (
+    (re.compile(r"^(?:openai[-_\s]?mcp|chatgpt(?:[-_\s/].*)?)$", re.IGNORECASE), "chatgpt"),
+    (re.compile(r"^claude[-_\s]?code(?:[-_\s/].*)?$", re.IGNORECASE), "claude-code"),
+    (re.compile(r"^claude(?:[-_\s]?(?:ai|desktop))?(?:[-_\s/].*)?$", re.IGNORECASE), "claude"),
+    (re.compile(r"^codex(?:[-_\s/].*)?$", re.IGNORECASE), "codex"),
+    (re.compile(r"^gemini(?:[-_\s/].*)?$", re.IGNORECASE), "gemini"),
+    (re.compile(r"^dot(?:[-_\s/].*)?$", re.IGNORECASE), "dot"),
+    (re.compile(r"^muse(?:[-_\s/].*)?$", re.IGNORECASE), "muse"),
+    (re.compile(r"^cherry[-_\s]?studio(?:[-_\s/].*)?$", re.IGNORECASE), "cherry-studio"),
+    (re.compile(r"^cursor(?:[-_\s/].*)?$", re.IGNORECASE), "cursor"),
+    (re.compile(r"^antigravity(?:[-_\s/].*)?$", re.IGNORECASE), "antigravity"),
+)
+_GENERIC_CLIENT_NAMES = frozenset({"mcp client", "mcp-client", "unknown", "client", "default"})
+
+
+def normalize_agent_name(raw):
+    """Canonicalize an agent or MCP-client identifier to a clean lowercase slug, or None."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = " ".join(_AGENT_CTRL_RE.sub(" ", raw).split()).strip()
+    if not cleaned:
+        return None
+    low = cleaned.casefold()
+    if low in _GENERIC_CLIENT_NAMES:
+        return None
+    for pattern, canonical in _AGENT_ALIAS_RULES:
+        if pattern.fullmatch(low):
+            return canonical
+    slug = re.sub(r"[\s/]+", "-", low)
+    slug = re.sub(r"[^0-9a-zA-Z_\u4e00-\u9fff.:-]+", "", slug).strip(".-_:")
+    return slug[:60] if slug else None
 
 PRIOR_ALPHA = 2.0
 PRIOR_BETA = 2.0
@@ -653,6 +687,7 @@ class MusicState:
         """Monotonically advance an exposure event through candidate->generated->delivered->impression->played->feedback."""
         if stage not in EXPOSURE_STAGE_ORDER:
             return None
+        clean_agent = normalize_agent_name(source_agent)
         target_order = EXPOSURE_STAGE_ORDER[stage]
         row = None
         if impression_id:
@@ -684,7 +719,7 @@ class MusicState:
             conn.execute(
                 "UPDATE rec_exposure_events SET stage = ?, updated_at = ?, "
                 "source_agent = COALESCE(?, source_agent) WHERE owner = ? AND impression_id = ?",
-                (new_stage, now, source_agent, owner, row["impression_id"]),
+                (new_stage, now, clean_agent, owner, row["impression_id"]),
             )
             return row["impression_id"]
         if create_if_missing and song_id is not None:
@@ -704,7 +739,7 @@ class MusicState:
                     (impression_id, request_id, batch_id, owner, song_id, canonical_id, stage,
                      source_agent, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (imp_id, req_id, b_id, owner, str(song_id), canonical_id, stage, source_agent, now, now))
+            """, (imp_id, req_id, b_id, owner, str(song_id), canonical_id, stage, clean_agent, now, now))
             return imp_id
         return None
 
@@ -805,7 +840,7 @@ class MusicState:
         )
         clean_req_id = request_id.strip()[:80] if isinstance(request_id, str) and request_id.strip() else None
         clean_imp_id = impression_id.strip()[:80] if isinstance(impression_id, str) and impression_id.strip() else None
-        clean_agent = source_agent.strip()[:60] if isinstance(source_agent, str) and source_agent.strip() else None
+        clean_agent = normalize_agent_name(source_agent)
         clean_channel = source_channel.strip()[:40] if isinstance(source_channel, str) and source_channel.strip() else None
         eff_event_origin = _infer_event_origin(origin, action, event_origin)
 
@@ -888,12 +923,16 @@ class MusicState:
                     "total_feedback_events": total,
                 }
 
-            # Idempotency & same-day revision guard for explicit feedback.
+            # Cross-agent idempotency, non-destructive enrichment & revision guard for explicit feedback.
             revised_row_id = None
+            merged_with_existing = False
+            previous_source_agent = None
+            previous_action = None
+            previous_rating = None
             if origin == "explicit" and action != "unblock":
                 if clean_idem:
                     dup = conn.execute(
-                        "SELECT id, action, rating, scope, weight, reason_tags, request_id, impression_id "
+                        "SELECT id, action, rating, scope, weight, reason_tags, request_id, impression_id, source_agent "
                         "FROM rec_feedback WHERE owner = ? AND idempotency_key = ? LIMIT 1",
                         (owner, clean_idem),
                     ).fetchone()
@@ -911,36 +950,84 @@ class MusicState:
                             "deduplicated": True,
                             "request_id": dup["request_id"],
                             "impression_id": dup["impression_id"],
+                            "source_agent": dup["source_agent"],
+                            "existing_source_agent": dup["source_agent"],
                             "total_feedback_events": total,
                         }
                 if song_key is not None:
-                    recent = conn.execute(
-                        "SELECT id, action, rating, scope, weight, reason_tags, note, request_id, impression_id "
-                        "FROM rec_feedback WHERE owner = ? AND origin = 'explicit' AND song_id = ? "
-                        "AND action NOT IN ('unblock', 'delivered', 'impression', 'audition') "
-                        "AND created_at >= ? ORDER BY created_at DESC, id DESC LIMIT 1",
-                        (owner, song_key, now - 86400.0),
-                    ).fetchone()
+                    recent = None
+                    # 1. Exact cross-agent exposure match (even past 24h) prevents backfilling the same batch twice.
+                    if clean_imp_id:
+                        recent = conn.execute(
+                            "SELECT id, action, rating, scope, weight, reason_tags, note, request_id, impression_id, source_agent "
+                            "FROM rec_feedback WHERE owner = ? AND origin = 'explicit' AND song_id = ? "
+                            "AND impression_id = ? AND action NOT IN ('unblock', 'delivered', 'impression', 'audition') "
+                            "ORDER BY created_at DESC, id DESC LIMIT 1",
+                            (owner, song_key, clean_imp_id),
+                        ).fetchone()
+                    if recent is None and clean_req_id:
+                        recent = conn.execute(
+                            "SELECT id, action, rating, scope, weight, reason_tags, note, request_id, impression_id, source_agent "
+                            "FROM rec_feedback WHERE owner = ? AND origin = 'explicit' AND song_id = ? "
+                            "AND request_id = ? AND action NOT IN ('unblock', 'delivered', 'impression', 'audition') "
+                            "ORDER BY created_at DESC, id DESC LIMIT 1",
+                            (owner, song_key, clean_req_id),
+                        ).fetchone()
+                    # 2. Same-day (24h) cross-agent song dedupe & non-destructive merge.
+                    if recent is None:
+                        recent = conn.execute(
+                            "SELECT id, action, rating, scope, weight, reason_tags, note, request_id, impression_id, source_agent "
+                            "FROM rec_feedback WHERE owner = ? AND origin = 'explicit' AND song_id = ? "
+                            "AND action NOT IN ('unblock', 'delivered', 'impression', 'audition') "
+                            "AND created_at >= ? ORDER BY created_at DESC, id DESC LIMIT 1",
+                            (owner, song_key, now - 86400.0),
+                        ).fetchone()
                     if recent:
-                        same_tags = _json_list(recent["reason_tags"]) == clean_tags
-                        same_scope = (recent["scope"] or "full") == effective_scope
-                        if recent["action"] == action and recent["rating"] == rating and same_tags and same_scope:
-                            total = conn.execute("SELECT COUNT(*) FROM rec_feedback WHERE owner = ?", (owner,)).fetchone()[0]
-                            return {
-                                "feedback_id": recent["id"],
-                                "action": action,
-                                "rating": rating,
-                                "scope": effective_scope,
-                                "weight": effective_weight,
-                                "reason_tags": clean_tags,
-                                "attributed_sources": merged_sources,
-                                "updated": {},
-                                "deduplicated": True,
-                                "request_id": recent["request_id"],
-                                "impression_id": recent["impression_id"],
-                                "total_feedback_events": total,
-                            }
-                        revised_row_id = recent["id"]
+                        prev_tags = _json_list(recent["reason_tags"])
+                        prev_scope = recent["scope"] or "full"
+                        prev_note = recent["note"]
+                        prev_agent = recent["source_agent"]
+                        same_verdict = (recent["action"] == action and recent["rating"] == rating)
+                        if same_verdict:
+                            prev_tags_norm = _norm_list(prev_tags)
+                            merged_tags = _norm_list(prev_tags_norm + clean_tags)
+                            added_tags = (merged_tags != prev_tags_norm)
+                            added_note = bool(clean_note and (not prev_note or clean_note not in prev_note))
+                            scope_changed = (scope is not None and effective_scope != prev_scope)
+                            if not (added_tags or added_note or scope_changed):
+                                total = conn.execute("SELECT COUNT(*) FROM rec_feedback WHERE owner = ?", (owner,)).fetchone()[0]
+                                return {
+                                    "feedback_id": recent["id"],
+                                    "action": action,
+                                    "rating": rating,
+                                    "scope": prev_scope,
+                                    "weight": effective_weight,
+                                    "reason_tags": prev_tags,
+                                    "attributed_sources": merged_sources,
+                                    "updated": {},
+                                    "deduplicated": True,
+                                    "request_id": recent["request_id"],
+                                    "impression_id": recent["impression_id"],
+                                    "source_agent": prev_agent,
+                                    "existing_source_agent": prev_agent,
+                                    "total_feedback_events": total,
+                                }
+                            # Non-destructively merge newly provided tags/notes onto the existing same-verdict row!
+                            clean_tags = merged_tags
+                            if not clean_note:
+                                clean_note = prev_note
+                            elif prev_note and clean_note not in prev_note:
+                                clean_note = f"{prev_note} | {clean_note}"[:300]
+                            if scope is None:
+                                effective_scope = prev_scope
+                            revised_row_id = recent["id"]
+                            merged_with_existing = True
+                            previous_source_agent = prev_agent
+                        else:
+                            revised_row_id = recent["id"]
+                            previous_source_agent = prev_agent
+                            previous_action = recent["action"]
+                            previous_rating = recent["rating"]
 
             if action == "unblock":
                 if song_key is not None:
@@ -1107,6 +1194,14 @@ class MusicState:
         }
         if revised_row_id is not None:
             res["revised"] = True
+            if merged_with_existing:
+                res["merged_with_existing"] = True
+            if previous_source_agent:
+                res["previous_source_agent"] = previous_source_agent
+            if previous_action is not None:
+                res["previous_action"] = previous_action
+            if previous_rating is not None:
+                res["previous_rating"] = previous_rating
         return res
 
     @staticmethod
@@ -1674,8 +1769,18 @@ class MusicState:
             "positive_song_ids": [],
             "negative_song_ids": [],
             "blocked_songs": set(),
+            "blocked_song_details": [],
             "blocked_artists": set(),
             "feedback_stats": {"total": 0, "explicit": 0, "implicit": 0, "positive": 0, "negative": 0},
+            "memory_sync": {
+                "last_feedback_id": None,
+                "last_feedback_at": None,
+                "last_batch_at": None,
+                "last_active_agent": None,
+                "total_feedback_events": 0,
+            },
+            "agent_contributions": {},
+            "recent_batches": [],
             "quality_metrics": {
                 "explicit_hit_rate": None,
                 "explicit_negative_rate": None,
@@ -1754,12 +1859,16 @@ class MusicState:
                 }
 
             blocked_songs, blocked_artists = set(), set()
+            blocked_song_rows = []
             for row in conn.execute(
-                "SELECT kind, value FROM rec_blocks WHERE owner = ?", (owner,),
+                "SELECT kind, value, created_at, note FROM rec_blocks WHERE owner = ? ORDER BY created_at DESC",
+                (owner,),
             ).fetchall():
                 if row["kind"] == "song":
                     try:
-                        blocked_songs.add(int(row["value"]))
+                        bsid = int(row["value"])
+                        blocked_songs.add(bsid)
+                        blocked_song_rows.append((bsid, float(row["created_at"]), row["note"]))
                     except ValueError:
                         pass
                 elif row["kind"] == "artist":
@@ -1767,6 +1876,8 @@ class MusicState:
 
             stats_row = conn.execute(
                 "SELECT COUNT(*) AS total, "
+                "MAX(id) AS last_id, "
+                "MAX(created_at) AS last_at, "
                 "SUM(CASE WHEN origin = 'explicit' AND action NOT IN ('unblock', 'delivered', 'impression', 'audition') THEN 1 ELSE 0 END) AS exp, "
                 "SUM(CASE WHEN origin != 'explicit' THEN 1 ELSE 0 END) AS imp, "
                 "SUM(CASE WHEN weight > 0 THEN 1 ELSE 0 END) AS pos, "
@@ -1776,6 +1887,72 @@ class MusicState:
                 "FROM rec_feedback WHERE owner = ?",
                 (owner,),
             ).fetchone()
+
+            agent_contributions = {}
+            for ar in conn.execute(
+                "SELECT COALESCE(source_agent, 'unattributed') AS agent, "
+                "SUM(CASE WHEN origin = 'explicit' AND action NOT IN ('unblock', 'delivered', 'impression', 'audition') THEN 1 ELSE 0 END) AS exp, "
+                "SUM(CASE WHEN origin != 'explicit' THEN 1 ELSE 0 END) AS imp, "
+                "SUM(CASE WHEN weight > 0 THEN 1 ELSE 0 END) AS pos, "
+                "SUM(CASE WHEN weight < 0 THEN 1 ELSE 0 END) AS neg, "
+                "MAX(created_at) AS last_at "
+                "FROM rec_feedback WHERE owner = ? GROUP BY 1",
+                (owner,),
+            ).fetchall():
+                agent_contributions[ar["agent"]] = {
+                    "explicit": int(ar["exp"] or 0),
+                    "implicit": int(ar["imp"] or 0),
+                    "positive": int(ar["pos"] or 0),
+                    "negative": int(ar["neg"] or 0),
+                    "batches": 0,
+                    "last_active_at": float(ar["last_at"]) if ar["last_at"] is not None else None,
+                }
+            for br in conn.execute(
+                "SELECT COALESCE(source_agent, 'unattributed') AS agent, COUNT(*) AS cnt, MAX(created_at) AS last_at "
+                "FROM rec_batches WHERE owner = ? GROUP BY 1",
+                (owner,),
+            ).fetchall():
+                entry = agent_contributions.setdefault(br["agent"], {
+                    "explicit": 0, "implicit": 0, "positive": 0, "negative": 0,
+                    "batches": 0, "last_active_at": None,
+                })
+                entry["batches"] = int(br["cnt"] or 0)
+                b_at = float(br["last_at"]) if br["last_at"] is not None else None
+                if b_at is not None and (entry["last_active_at"] is None or b_at > entry["last_active_at"]):
+                    entry["last_active_at"] = b_at
+
+            recent_batch_rows = conn.execute(
+                "SELECT b.request_id, b.batch_id, b.source_agent, b.mode, b.delivered_count, b.created_at, "
+                "(SELECT COUNT(*) FROM rec_exposure_events e WHERE e.owner = b.owner AND e.request_id = b.request_id "
+                " AND e.stage != 'candidate' AND NOT EXISTS ("
+                "   SELECT 1 FROM rec_feedback f WHERE f.owner = e.owner "
+                "   AND f.action NOT IN ('unblock', 'delivered', 'impression', 'audition') "
+                "   AND (f.impression_id = e.impression_id OR (f.impression_id IS NULL AND f.song_id = e.song_id AND f.created_at >= e.created_at - 60))"
+                " )) AS unrated_count "
+                "FROM rec_batches b WHERE b.owner = ? ORDER BY b.created_at DESC LIMIT 5",
+                (owner,),
+            ).fetchall()
+            recent_batches = [
+                {
+                    "request_id": r["request_id"],
+                    "batch_id": r["batch_id"],
+                    "source_agent": r["source_agent"],
+                    "mode": r["mode"],
+                    "delivered_count": int(r["delivered_count"] or 0),
+                    "unrated_count": int(r["unrated_count"] or 0),
+                    "created_at": float(r["created_at"]),
+                }
+                for r in recent_batch_rows
+            ]
+            last_batch_at = recent_batches[0]["created_at"] if recent_batches else None
+            last_active_row = conn.execute(
+                "SELECT source_agent FROM rec_feedback WHERE owner = ? AND source_agent IS NOT NULL "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (owner,),
+            ).fetchone()
+            last_active_agent = last_active_row["source_agent"] if last_active_row else (
+                recent_batches[0]["source_agent"] if recent_batches else None
+            )
 
             if include_quality_metrics:
                 all_fb_chron = conn.execute("""
@@ -1815,18 +1992,31 @@ class MusicState:
                     neg_ids.append(sid)
 
             note_rows = conn.execute(
-                "SELECT action, rating, song_id, artist, style, mood, reason_tags, scope, note, created_at "
+                "SELECT id AS feedback_id, action, rating, song_id, artist, style, mood, reason_tags, scope, note, "
+                "source_agent, event_origin, request_id, impression_id, created_at "
                 "FROM rec_feedback "
                 "WHERE owner = ? AND (note IS NOT NULL OR reason_tags IS NOT NULL) "
                 "ORDER BY created_at DESC, id DESC LIMIT ?",
                 (owner, recent_limit),
             ).fetchall()
             fb_rows = conn.execute(
-                "SELECT action, rating, song_id, artist, style, mood, reason_tags, language, decade, source, "
-                "scope, origin, weight, note, created_at "
+                "SELECT id AS feedback_id, action, rating, song_id, artist, style, mood, reason_tags, language, decade, "
+                "source, scope, origin, event_origin, source_agent, request_id, impression_id, weight, note, created_at "
                 "FROM rec_feedback WHERE owner = ? ORDER BY created_at DESC, id DESC LIMIT ?",
                 (owner, recent_limit),
             ).fetchall()
+
+            entity_lookup_ids = {
+                str(r["song_id"]) for r in (*note_rows, *fb_rows) if r["song_id"]
+            } | {str(bsid) for bsid, _, _ in blocked_song_rows[:30]}
+            ent_titles = {}
+            if entity_lookup_ids:
+                id_list = list(entity_lookup_ids)
+                for er in conn.execute(
+                    f"SELECT song_id, title, artist FROM song_entities WHERE song_id IN ({','.join('?' for _ in id_list)})",
+                    id_list,
+                ).fetchall():
+                    ent_titles[str(er["song_id"])] = (er["title"], er["artist"])
 
         def pack_row(row, keys):
             out = {}
@@ -1838,13 +2028,36 @@ class MusicState:
                     parsed = _json_list(val)
                     if parsed:
                         out[k] = parsed
+                elif k == "song_id" and str(val).isdigit():
+                    out[k] = int(val)
                 else:
                     out[k] = val
+            sid = out.get("song_id")
+            if sid is not None and str(sid) in ent_titles:
+                title, ent_art = ent_titles[str(sid)]
+                if title and title != "?":
+                    out["title"] = title
+                if not out.get("artist") and ent_art and ent_art != "?":
+                    out["artist"] = ent_art
             return out
+
+        blocked_song_details = []
+        for bsid, b_ts, b_note in blocked_song_rows[:30]:
+            ent = ent_titles.get(str(bsid))
+            item = {"song_id": bsid, "blocked_at": b_ts}
+            if ent:
+                if ent[0] and ent[0] != "?":
+                    item["title"] = ent[0]
+                if ent[1] and ent[1] != "?":
+                    item["artist"] = ent[1]
+            if b_note:
+                item["note"] = b_note
+            blocked_song_details.append(item)
 
         exp_total = int(stats_row["exp"] or 0)
         exp_pos = int(stats_row["exp_pos"] or 0)
         exp_neg = int(stats_row["exp_neg"] or 0)
+        total_fb = int(stats_row["total"] or 0)
 
         return {
             "bandit": bandit,
@@ -1854,14 +2067,24 @@ class MusicState:
             "positive_song_ids": pos_ids,
             "negative_song_ids": neg_ids,
             "blocked_songs": blocked_songs,
+            "blocked_song_details": blocked_song_details,
             "blocked_artists": blocked_artists,
             "feedback_stats": {
-                "total": int(stats_row["total"] or 0),
+                "total": total_fb,
                 "explicit": exp_total,
                 "implicit": int(stats_row["imp"] or 0),
                 "positive": int(stats_row["pos"] or 0),
                 "negative": int(stats_row["neg"] or 0),
             },
+            "memory_sync": {
+                "last_feedback_id": int(stats_row["last_id"]) if stats_row["last_id"] is not None else None,
+                "last_feedback_at": float(stats_row["last_at"]) if stats_row["last_at"] is not None else None,
+                "last_batch_at": last_batch_at,
+                "last_active_agent": last_active_agent,
+                "total_feedback_events": total_fb,
+            },
+            "agent_contributions": agent_contributions,
+            "recent_batches": recent_batches,
             "quality_metrics": {
                 "explicit_hit_rate": round(exp_pos / exp_total, 4) if exp_total else None,
                 "explicit_negative_rate": round(exp_neg / exp_total, 4) if exp_total else None,
@@ -1872,12 +2095,16 @@ class MusicState:
                 "offline_eval": offline_eval,
             },
             "recent_notes": [
-                pack_row(row, ("action", "rating", "song_id", "artist", "style", "mood", "reason_tags", "scope", "note", "created_at"))
+                pack_row(row, ("feedback_id", "action", "rating", "song_id", "artist", "style", "mood",
+                               "reason_tags", "scope", "note", "source_agent", "event_origin",
+                               "request_id", "impression_id", "created_at"))
                 for row in note_rows
             ],
             "recent_feedback": [
-                pack_row(row, ("action", "rating", "song_id", "artist", "style", "mood", "reason_tags", "language",
-                               "decade", "source", "scope", "origin", "weight", "note", "created_at"))
+                pack_row(row, ("feedback_id", "action", "rating", "song_id", "artist", "style", "mood",
+                               "reason_tags", "language", "decade", "source", "scope", "origin",
+                               "event_origin", "source_agent", "request_id", "impression_id",
+                               "weight", "note", "created_at"))
                 for row in fb_rows
             ],
         }
@@ -1889,6 +2116,7 @@ class MusicState:
         """Persist a full recommendation batch and per-item exposure lifecycle events."""
         owner = str(owner)
         now = float(time.time() if now is None else now)
+        clean_agent = normalize_agent_name(source_agent)
         with self.connect(immediate=True) as conn:
             conn.execute("""
                 INSERT OR REPLACE INTO rec_batches
@@ -1903,7 +2131,7 @@ class MusicState:
                 1 if track_impressions else 0,
                 len(selected_events) + len(pool_events),
                 len(selected_events),
-                source_agent,
+                clean_agent,
                 json.dumps(decision_context or {}, ensure_ascii=False) if decision_context else None,
             ))
             for stage, items in (("delivered", selected_events), ("candidate", pool_events)):
@@ -1921,7 +2149,7 @@ class MusicState:
                         ev.get("final_score"),
                         json.dumps(ev.get("retrieval_evidence") or [], ensure_ascii=False),
                         json.dumps(ev.get("evidence_summary") or {}, ensure_ascii=False),
-                        source_agent, now, now,
+                        clean_agent, now, now,
                     ))
             conn.execute("""
                 DELETE FROM rec_batches WHERE owner = ? AND request_id NOT IN (
@@ -2079,12 +2307,15 @@ class MusicState:
 
     def get_recommendation_history(self, owner, *, since=None, until=None, song_id=None,
                                    request_id=None, batch_id=None, stage=None,
+                                   source_agent=None, exclude_source_agent=None,
                                    unrated_only=False, include_candidates=False,
                                    limit=20, offset=0):
         """Query exposure ledger & recommendation batches with pagination and feedback linkage."""
         owner = str(owner)
         limit = max(1, min(int(limit), 100))
         offset = max(0, int(offset))
+        clean_agent = normalize_agent_name(source_agent) if source_agent else None
+        clean_excl_agent = normalize_agent_name(exclude_source_agent) if exclude_source_agent else None
         with self.connect(create=False) as conn:
             if conn is None:
                 return {"batches": [], "exposures": [], "total": 0, "has_more": False, "next_offset": None}
@@ -2103,6 +2334,12 @@ class MusicState:
             if batch_id:
                 b_clauses.append("batch_id = ?")
                 b_args.append(str(batch_id))
+            if clean_agent:
+                b_clauses.append("source_agent = ?")
+                b_args.append(clean_agent)
+            if clean_excl_agent:
+                b_clauses.append("(source_agent IS NULL OR source_agent != ?)")
+                b_args.append(clean_excl_agent)
             batch_rows = conn.execute(
                 f"SELECT request_id, batch_id, created_at, algorithm_version, mode, constraints_json, "
                 f"strategy_variant, track_impressions, candidate_count, delivered_count, source_agent "
@@ -2143,6 +2380,12 @@ class MusicState:
             if batch_id:
                 e_clauses.append("e.batch_id = ?")
                 e_args.append(str(batch_id))
+            if clean_agent:
+                e_clauses.append("e.source_agent = ?")
+                e_args.append(clean_agent)
+            if clean_excl_agent:
+                e_clauses.append("(e.source_agent IS NULL OR e.source_agent != ?)")
+                e_args.append(clean_excl_agent)
             if stage:
                 e_clauses.append("e.stage = ?")
                 e_args.append(str(stage))
@@ -2182,7 +2425,7 @@ class MusicState:
                     fb_conds.append(f"song_id IN ({','.join('?' for _ in page_song_ids)})")
                     fb_params.extend(page_song_ids)
                 for fr in conn.execute(
-                    f"SELECT id, action, rating, origin, event_origin, created_at, song_id, impression_id "
+                    f"SELECT id, action, rating, origin, event_origin, source_agent, created_at, song_id, impression_id "
                     f"FROM rec_feedback WHERE owner = ? AND ({' OR '.join(fb_conds)}) "
                     f"ORDER BY created_at DESC, id DESC",
                     fb_params,
@@ -2235,6 +2478,7 @@ class MusicState:
                             "rating": fr["rating"],
                             "origin": fr["origin"],
                             "event_origin": fr["event_origin"],
+                            "source_agent": fr["source_agent"],
                             "created_at": float(fr["created_at"]),
                         }
                         for fr in fb_rows
@@ -2243,7 +2487,8 @@ class MusicState:
 
             # Fallback to legacy pre-v5 rec_impressions if no v5 exposure events match (e.g. historical queries).
             legacy_impressions = []
-            if total == 0 and not request_id and not batch_id and (not stage or stage in ("delivered", "impression")):
+            if (total == 0 and not request_id and not batch_id and not clean_agent
+                    and (not stage or stage in ("delivered", "impression"))):
                 l_clauses, l_args = ["owner = ?", "exposure_kind = 'primary'"], [owner]
                 if since is not None:
                     l_clauses.append("last_shown_at >= ?")
@@ -2294,17 +2539,22 @@ class MusicState:
             "next_offset": (offset + len(exposures)) if has_more else None,
         }
 
-    def get_feedback_history(self, owner, *, since=None, until=None, song_id=None,
-                             request_id=None, impression_id=None, action=None,
+    def get_feedback_history(self, owner, *, since=None, until=None, since_feedback_id=None,
+                             song_id=None, request_id=None, impression_id=None, action=None,
                              origin=None, event_origin=None, source_agent=None,
-                             limit=30, offset=0):
-        """Return paginated full audit rows from rec_feedback."""
+                             exclude_source_agent=None, limit=30, offset=0):
+        """Return paginated full audit rows from rec_feedback with cursor sync & cached song titles."""
         owner = str(owner)
         limit = max(1, min(int(limit), 100))
         offset = max(0, int(offset))
+        clean_agent = normalize_agent_name(source_agent) if source_agent else None
+        clean_excl_agent = normalize_agent_name(exclude_source_agent) if exclude_source_agent else None
         with self.connect(create=False) as conn:
             if conn is None:
-                return {"items": [], "total": 0, "limit": limit, "offset": offset, "has_more": False, "next_offset": None}
+                return {
+                    "items": [], "total": 0, "limit": limit, "offset": offset,
+                    "has_more": False, "next_offset": None, "latest_feedback_id": None,
+                }
             clauses, args = ["owner = ?"], [owner]
             if since is not None:
                 clauses.append("created_at >= ?")
@@ -2312,6 +2562,9 @@ class MusicState:
             if until is not None:
                 clauses.append("created_at <= ?")
                 args.append(float(until))
+            if since_feedback_id is not None:
+                clauses.append("id > ?")
+                args.append(int(since_feedback_id))
             if song_id is not None:
                 clauses.append("song_id = ?")
                 args.append(str(song_id))
@@ -2330,25 +2583,44 @@ class MusicState:
             if event_origin:
                 clauses.append("event_origin = ?")
                 args.append(str(event_origin))
-            if source_agent:
+            if clean_agent:
                 clauses.append("source_agent = ?")
-                args.append(str(source_agent))
+                args.append(clean_agent)
+            if clean_excl_agent:
+                clauses.append("(source_agent IS NULL OR source_agent != ?)")
+                args.append(clean_excl_agent)
 
             where_sql = " AND ".join(clauses)
             total = conn.execute(f"SELECT COUNT(*) FROM rec_feedback WHERE {where_sql}", args).fetchone()[0]
+            latest_id_row = conn.execute(
+                "SELECT MAX(id) AS latest_id FROM rec_feedback WHERE owner = ?", (owner,),
+            ).fetchone()
+            latest_feedback_id = int(latest_id_row["latest_id"]) if (latest_id_row and latest_id_row["latest_id"] is not None) else None
+            order_sql = "ORDER BY id ASC" if since_feedback_id is not None else "ORDER BY created_at DESC, id DESC"
             rows = conn.execute(
                 f"SELECT id, created_at, action, song_id, artist, style, mood, language, decade, source, "
                 f"weight, note, rating, reason_tags, scope, origin, artists_json, styles_json, moods_json, "
                 f"sources_json, request_id, impression_id, source_agent, source_channel, event_origin "
-                f"FROM rec_feedback WHERE {where_sql} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                f"FROM rec_feedback WHERE {where_sql} {order_sql} LIMIT ? OFFSET ?",
                 [*args, limit, offset],
             ).fetchall()
+
+            page_song_ids = list({str(r["song_id"]) for r in rows if r["song_id"]})
+            ent_titles = {}
+            if page_song_ids:
+                for er in conn.execute(
+                    f"SELECT song_id, title, artist FROM song_entities WHERE song_id IN ({','.join('?' for _ in page_song_ids)})",
+                    page_song_ids,
+                ).fetchall():
+                    ent_titles[str(er["song_id"])] = (er["title"], er["artist"])
 
         items = []
         for r in rows:
             sid = int(r["song_id"]) if (r["song_id"] and str(r["song_id"]).isdigit()) else r["song_id"]
             ev_origin = r["event_origin"] or _infer_event_origin(r["origin"], r["action"])
-            items.append({
+            artists_out = _json_list(r["artists_json"]) or ([r["artist"]] if r["artist"] else [])
+            ent = ent_titles.get(str(r["song_id"])) if r["song_id"] else None
+            item = {
                 "feedback_id": r["id"],
                 "song_id": sid,
                 "request_id": r["request_id"],
@@ -2364,13 +2636,19 @@ class MusicState:
                 "created_at": float(r["created_at"]),
                 "origin": r["origin"],
                 "event_origin": ev_origin,
-                "artists": _json_list(r["artists_json"]) or ([r["artist"]] if r["artist"] else []),
+                "artists": artists_out,
                 "styles": _json_list(r["styles_json"]) or ([r["style"]] if r["style"] else []),
                 "moods": _json_list(r["moods_json"]) or ([r["mood"]] if r["mood"] else []),
                 "sources": _json_list(r["sources_json"]) or ([r["source"]] if r["source"] else []),
                 "language": r["language"],
                 "decade": r["decade"],
-            })
+            }
+            if ent:
+                if ent[0] and ent[0] != "?":
+                    item["title"] = ent[0]
+                if not artists_out and ent[1] and ent[1] != "?":
+                    item["artists"] = [a.strip() for a in str(ent[1]).split(",") if a.strip()]
+            items.append(item)
         has_more = (offset + len(items)) < total
         return {
             "items": items,
@@ -2379,6 +2657,7 @@ class MusicState:
             "offset": offset,
             "has_more": has_more,
             "next_offset": (offset + len(items)) if has_more else None,
+            "latest_feedback_id": latest_feedback_id,
         }
 
     def upsert_song_entities(self, entities, *, now=None):

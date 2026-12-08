@@ -26,6 +26,7 @@ from music_state import (
     EXPOSURE_STAGES as _EXPOSURE_STAGES,
     FEEDBACK_WEIGHTS as _FEEDBACK_WEIGHTS,
     MusicState,
+    normalize_agent_name,
 )
 from native_playback import NetEaseMacPlayer
 from oauth import (
@@ -75,7 +76,7 @@ from recommender import (
 )
 from together.lyrics import lines_at, timed_lines
 
-VERSION = "5.0.3"
+VERSION = "5.1.0"
 
 # --- .env loading ---
 _DOTENV_PATH = None
@@ -2733,6 +2734,14 @@ def save_recommendations(params, *, expected_generation=None, before_write=None,
     track_impressions = params.get("track_impressions", True)
     if type(track_impressions) is not bool:
         return {"error": "track_impressions must be a boolean"}
+    raw_agent = params.get("source_agent")
+    if raw_agent is not None and (not isinstance(raw_agent, str) or len(raw_agent.strip()) > 60):
+        return {"error": "source_agent must be a string of up to 60 characters"}
+    source_agent = normalize_agent_name(raw_agent) if isinstance(raw_agent, str) and raw_agent.strip() else None
+    raw_req_id = params.get("request_id")
+    if raw_req_id is not None and (not isinstance(raw_req_id, str) or len(raw_req_id.strip()) > 80):
+        return {"error": "request_id must be a string of up to 80 characters"}
+    request_id = raw_req_id.strip() if isinstance(raw_req_id, str) and raw_req_id.strip() else None
     target = params.get("playlist_id")
     name = params.get("name")
     if target is not None:
@@ -2773,9 +2782,12 @@ def save_recommendations(params, *, expected_generation=None, before_write=None,
                 _invalidate_owned_library_cache()
     if implicit_save:
         if endorse:
-            _record_implicit_action(_CORE_REF, "save", ids)
+            _record_implicit_action(_CORE_REF, "save", ids, source_agent=source_agent, request_id=request_id)
         elif track_impressions:
-            _record_implicit_action(_CORE_REF, "impression", ids, dedupe_window=300.0)
+            _record_implicit_action(
+                _CORE_REF, "impression", ids, dedupe_window=300.0,
+                source_agent=source_agent, request_id=request_id,
+            )
     return {"playlist_id": pid, "status": "saved", "added": len(missing),
             "already_present": len(ids) - len(missing), "song_ids": ids}
 
@@ -2968,8 +2980,8 @@ def post_comment(params):
 _WORKFLOW_FIELDS = {
     "discover": {
         "limit", "mode", "genre", "seed_song_id", "seed_query", "include_heard",
-        "novelty", "wildcard_slots", "moods", "languages", "decades", "tempo",
-        "focus_artists", "avoid_artists",
+        "track_impressions", "novelty", "wildcard_slots", "moods", "languages",
+        "decades", "tempo", "focus_artists", "avoid_artists", "source_agent",
     },
     "organize_likes": {"limit", "group_by"},
     "listening_report": {"period", "date", "source", "top"},
@@ -2997,7 +3009,7 @@ def _workflow_options(workflow, options):
     if workflow == "discover":
         if options.get("mode", "balanced") not in ("familiar", "balanced", "explore"):
             return {"error": "mode must be familiar, balanced or explore."}
-        for key, maximum in (("genre", 40), ("seed_query", 200)):
+        for key, maximum in (("genre", 40), ("seed_query", 200), ("source_agent", 60)):
             if key in options and (not isinstance(options[key], str) or
                                    not 0 < len(options[key].strip()) <= maximum):
                 return {"error": f"{key} must be a non-empty string of up to {maximum} characters."}
@@ -3676,6 +3688,8 @@ _WORKFLOW_SCHEMA = {
                     "avoid_artists": {"type": "array", "items": {"type": "string", "maxLength": 60}, "maxItems": 10},
                     "seed_song_id": _SOCIAL_ID, "seed_query": {"type": "string", "maxLength": 200},
                     "include_heard": {"type": "boolean"},
+                    "track_impressions": {"type": "boolean"},
+                    "source_agent": {"type": "string", "maxLength": 60},
                     "group_by": {"type": "string", "enum": ["style", "artist", "decade"]},
                     "period": {"type": "string", "enum": ["month", "year"]},
                     "date": {"type": "string", "maxLength": 7},
@@ -4037,23 +4051,29 @@ TOOLS = [
                }, read_only=True),
     _tool_spec("get_recommendation_history", "Query historical recommendation batches and exposure lifecycle ledger "
                "(candidate/generated/delivered/impression/played/feedback) with linked feedback, repeat exposure counts, "
-               "unrated_only filtering, time bounds, and pagination.", {
+               "cross-agent filtering (source_agent / exclude_source_agent), unrated_only filtering, time bounds, and pagination.", {
                    "since": {"type": "string", "description": "Unix timestamp or ISO-8601 start time."},
                    "until": {"type": "string", "description": "Unix timestamp or ISO-8601 end time."},
                    "song_id": {"type": "integer", "minimum": 1},
                    "request_id": {"type": "string", "maxLength": 80},
                    "batch_id": {"type": "string", "maxLength": 80},
                    "stage": {"type": "string", "enum": list(_EXPOSURE_STAGES)},
+                   "source_agent": {"type": "string", "maxLength": 60,
+                                    "description": "Filter batches and exposures to one normalized agent (e.g. muse, dot, chatgpt)."},
+                   "exclude_source_agent": {"type": "string", "maxLength": 60,
+                                            "description": "Exclude batches and exposures created by this agent to inspect other agents' activity."},
                    "unrated_only": {"type": "boolean", "default": False},
                    "include_candidates": {"type": "boolean", "default": False},
                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
                    "offset": {"type": "integer", "minimum": 0, "default": 0},
                }, read_only=True),
-    _tool_spec("get_feedback_history", "Query the full feedback audit ledger with feedback_id, request_id, "
-               "impression_id, action, rating, scope, reason_tags, note, source_agent, source_channel, origin, "
-               "event_origin, and pagination.", {
+    _tool_spec("get_feedback_history", "Query the unified multi-agent feedback audit ledger with feedback_id, cached song title, "
+               "request_id, impression_id, action, rating, scope, reason_tags, note, source_agent, source_channel, origin, "
+               "event_origin, incremental since_feedback_id cursor sync, exclude_source_agent, and pagination.", {
                    "since": {"type": "string", "description": "Unix timestamp or ISO-8601 start time."},
                    "until": {"type": "string", "description": "Unix timestamp or ISO-8601 end time."},
+                   "since_feedback_id": {"type": "integer", "minimum": 0,
+                                         "description": "Incremental cursor: return feedback rows with feedback_id > since_feedback_id (ascending)."},
                    "song_id": {"type": "integer", "minimum": 1},
                    "request_id": {"type": "string", "maxLength": 80},
                    "impression_id": {"type": "string", "maxLength": 80},
@@ -4061,6 +4081,8 @@ TOOLS = [
                    "origin": {"type": "string", "enum": ["explicit", "implicit"]},
                    "event_origin": {"type": "string", "enum": sorted(_EVENT_ORIGINS)},
                    "source_agent": {"type": "string", "maxLength": 60},
+                   "exclude_source_agent": {"type": "string", "maxLength": 60,
+                                            "description": "Exclude rows from this agent to pull only other agents' feedback."},
                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
                    "offset": {"type": "integer", "minimum": 0, "default": 0},
                }, read_only=True),
@@ -4100,6 +4122,10 @@ TOOLS = [
                                "description": "Set true only if the user already likes/endorses these songs (+0.6 save boost)."},
                    "track_impressions": {"type": "boolean", "default": True,
                                          "description": "Record saved tracks as delivered user exposures (default true)."},
+                   "request_id": {"type": "string", "maxLength": 80,
+                                  "description": "Optional recommend_music request_id linking saved songs to their exposure batch."},
+                   "source_agent": {"type": "string", "maxLength": 60,
+                                    "description": "Optional calling agent identifier (auto-detected from MCP/OAuth client if omitted)."},
                }, ("song_ids",)),
     {"name": "get_liked_songs", "description": "Get liked (red-heart) songs; by default includes track details. Use offset/limit to page.",
      "annotations": _RO_ANNOT,
@@ -4286,9 +4312,24 @@ SUPPORTED_PROTOCOL_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2025-0
 LATEST_PROTOCOL_VERSION = "2025-11-25"
 MAX_BODY_BYTES = 1 << 20
 
-_sessions = {}          # Mcp-Session-Id -> {"version": str, "created": float}
+_sessions = {}          # Mcp-Session-Id -> {"version": str, "created": float, "agent": str | None}
 _sse_sessions = {}      # legacy sessionId -> queue.Queue of outgoing messages
+_sse_session_meta = {}  # legacy sessionId -> {"agent": str | None}
 _sessions_lock = threading.Lock()
+
+def _extract_init_client_name(payload):
+    """Extract normalized clientInfo.name from an initialize JSON-RPC message (or batch)."""
+    messages = payload if isinstance(payload, list) else [payload]
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("method") == "initialize":
+            params = msg.get("params")
+            if isinstance(params, dict):
+                info = params.get("clientInfo")
+                if isinstance(info, dict):
+                    agent = normalize_agent_name(info.get("name"))
+                    if agent:
+                        return agent
+    return None
 
 def _rpc_error(req_id, code, message):
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
@@ -4317,25 +4358,37 @@ def call_tool(name, arguments, auth=None):
         return {"content": [{"type": "text", "text": json.dumps({"error": denied}, ensure_ascii=False)}],
                 "isError": True}
     handler = TOOL_DISPATCH[name]
+    caller_agent = normalize_agent_name((auth or {}).get("agent")) if isinstance(auth, dict) else None
+    call_args = arguments
+    if caller_agent and isinstance(arguments, dict):
+        if name in ("recommend_music", "record_recommendation_feedback", "save_recommendations"):
+            if not arguments.get("source_agent"):
+                call_args = dict(arguments, source_agent=caller_agent)
+        elif name in ("run_music_workflow", "build_music_playlist"):
+            opts = arguments.get("options")
+            if arguments.get("workflow") == "discover" and (
+                opts is None or (isinstance(opts, dict) and not opts.get("source_agent"))
+            ):
+                call_args = dict(arguments, options={**(opts or {}), "source_agent": caller_agent})
     logger.info(f"Tool call: {name}")
-    if REMOTE_PLAYBACK is not None and is_playback_call(name, arguments):
+    if REMOTE_PLAYBACK is not None and is_playback_call(name, call_args):
         try:
-            bridged = REMOTE_PLAYBACK.call(name, arguments)
+            bridged = REMOTE_PLAYBACK.call(name, call_args)
         except BridgeError as error:
-            payload = {"target": arguments.get("target", "macos"), "playback_host": "paired_mac",
+            payload = {"target": call_args.get("target", "macos"), "playback_host": "paired_mac",
                        "error": str(error)}
             return {"isError": True, "content": [{"type": "text", "text": json.dumps(payload)}]}
         if name == "play_song" and not bridged.get("isError"):
             played = _object(_object(bridged.get("structuredContent")).get("track")).get("song_id")
             if played is not None:
-                _record_implicit_action(_CORE_REF, "audition", [played])
+                _record_implicit_action(_CORE_REF, "audition", [played], source_agent=caller_agent)
         return bridged
     try:
         if name in ("recommend_music", "run_music_workflow"):
             can_write_fb = tool_permission_error("record_recommendation_feedback", auth) is None
-            tool_result = handler(arguments, allow_feedback_write=can_write_fb)
+            tool_result = handler(call_args, allow_feedback_write=can_write_fb)
         else:
-            tool_result = handler(arguments)
+            tool_result = handler(call_args)
     except Exception as e:
         logger.error(f"Tool error [{name}]: {type(e).__name__}: {e}")
         return {"content": [{"type": "text", "text": json.dumps({"error": str(e)}, ensure_ascii=False)}], "isError": True}
@@ -4350,7 +4403,7 @@ def call_tool(name, arguments, auth=None):
         if name == "play_song":
             played = _object(tool_result.get("track")).get("song_id")
             if played is not None:
-                _record_implicit_action(_CORE_REF, "audition", [played])
+                _record_implicit_action(_CORE_REF, "audition", [played], source_agent=caller_agent)
     return result
 
 def handle_rpc(message, auth=None):
@@ -4385,10 +4438,14 @@ def handle_rpc(message, auth=None):
                       "decision_context before re-ranking or curating final playlists. Query deeper details on demand "
                       "via get_candidate_evidence, get_listening_evidence, get_candidate_relations, "
                       "get_listening_sessions, get_recommendation_history, get_feedback_history, and "
-                      "get_user_taste_profile. Keep track_impressions=false during tests or multi-pass candidate "
-                      "gathering, log final delivered picks with action='delivered'|'impression', and sync all user "
-                      "ratings immediately via record_recommendation_feedback (linking request_id/impression_id and "
-                      "using scope='song'|'vibe'|'full'). "
+                      "get_user_taste_profile. All connected agents (ChatGPT, Claude, Codex, Gemini, Dot, Muse, etc.) "
+                      "share one unified per-account taste memory and feedback ledger: check get_taste_memory or "
+                      "decision_context.shared_memory_sync (and get_feedback_history with since_feedback_id / "
+                      "exclude_source_agent) before curating or backfilling so feedback logged by another agent is "
+                      "respected without double-counting. Keep track_impressions=false during tests or multi-pass "
+                      "candidate gathering, log final delivered picks with action='delivered'|'impression', and sync "
+                      "all user ratings immediately via record_recommendation_feedback (linking request_id/impression_id, "
+                      "passing source_agent when distinct from your MCP client name, and using scope='song'|'vibe'|'full'). "
                       "Playback defaults to the official NetEase Music app on " + mac_target +
                       "with mpv (mcp_host) as automatic fallback when the Mac app is unavailable or "
                       "when mpv-only options (queue_song_ids, non-standard level, start_paused, "
@@ -4523,8 +4580,14 @@ def authenticate(header):
         if OAUTH:
             claims = OAUTH.access_claims(supplied)
             if claims is not None:
-                return {"kind": "oauth", "claims": claims,
-                        "scopes": sorted(scope_set(claims.get("scope")))}
+                client_claims = OAUTH.verify_client(claims.get("client_id"))
+                client_name = client_claims.get("client_name") if isinstance(client_claims, dict) else None
+                agent = normalize_agent_name(client_name)
+                ctx = {"kind": "oauth", "claims": claims,
+                       "scopes": sorted(scope_set(claims.get("scope")))}
+                if agent:
+                    ctx["agent"] = agent
+                return ctx
     return None
 
 def token_ok(header):
@@ -4554,7 +4617,7 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             self.send_header('Vary', 'Origin')
             self.send_header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
             self.send_header('Access-Control-Allow-Headers',
-                             'Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID')
+                             'Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, X-MCP-Agent')
             self.send_header('Access-Control-Expose-Headers', 'Mcp-Session-Id, WWW-Authenticate')
 
     def _send(self, status, data=None, headers=None):
@@ -4944,6 +5007,17 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             known = _sessions.pop(sid, None) if sid else None
         self._send(204 if known else 404)
 
+    def _request_auth_context(self, session_agent=None):
+        base = getattr(self, 'auth_context', None)
+        if base is None:
+            return None
+        ctx = dict(base)
+        hdr_agent = normalize_agent_name(self.headers.get('X-MCP-Agent'))
+        resolved = hdr_agent or normalize_agent_name(session_agent) or ctx.get("agent")
+        if resolved:
+            ctx["agent"] = resolved
+        return ctx
+
     def do_POST(self):
         path = self._path()
         if OAUTH and path == '/register':
@@ -4973,24 +5047,29 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             logger.warning("Rejected POST /mcp: unsupported MCP-Protocol-Version=%r", version[:64])
             return self._send(400, _rpc_error(None, -32600, f"Unsupported MCP-Protocol-Version: {version}"))
         sid = self.headers.get('Mcp-Session-Id')
+        session_agent = None
         if sid:
             with _sessions_lock:
-                known = sid in _sessions
-            if not known:
+                sess = _sessions.get(sid)
+            if sess is None:
                 logger.info("POST /mcp unknown session -> 404")
                 return self._send(404, _rpc_error(None, -32001, "Session not found"))
+            session_agent = sess.get("agent")
         payload, ok = self._read_json()
         if not ok:
             return
-        response, init_version = handle_payload(payload, getattr(self, 'auth_context', None))
+        init_agent = _extract_init_client_name(payload)
+        req_auth = self._request_auth_context(init_agent or session_agent)
+        response, init_version = handle_payload(payload, req_auth)
         headers = {}
         if init_version:
-            sid = str(uuid.uuid4())
+            new_sid = str(uuid.uuid4())
+            stored_agent = (req_auth or {}).get("agent")
             with _sessions_lock:
-                _sessions[sid] = {"version": init_version, "created": time.time()}
+                _sessions[new_sid] = {"version": init_version, "created": time.time(), "agent": stored_agent}
                 if len(_sessions) > 1000:  # forget the oldest; that client just re-initializes
                     _sessions.pop(next(iter(_sessions)))
-            headers['Mcp-Session-Id'] = sid
+            headers['Mcp-Session-Id'] = new_sid
         if response is None:
             return self._send(202, None, headers)
         self._send(200, response, headers)
@@ -5437,17 +5516,25 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         finally:
             with _sessions_lock:
                 _sse_sessions.pop(sid, None)
+                _sse_session_meta.pop(sid, None)
 
     def _handle_legacy_post(self):
         sid = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('sessionId', [''])[0]
         with _sessions_lock:
             outbox = _sse_sessions.get(sid)
+            session_agent = (_sse_session_meta.get(sid) or {}).get("agent")
         if outbox is None:
             return self._send(404, {"error": "Unknown sessionId"})
         payload, ok = self._read_json()
         if not ok:
             return
-        response, _ = handle_payload(payload, getattr(self, 'auth_context', None))
+        init_agent = _extract_init_client_name(payload)
+        if init_agent:
+            with _sessions_lock:
+                if sid in _sse_sessions:
+                    _sse_session_meta[sid] = {"agent": init_agent}
+            session_agent = init_agent
+        response, _ = handle_payload(payload, self._request_auth_context(session_agent))
         if response is not None:
             try:
                 outbox.put_nowait(response)

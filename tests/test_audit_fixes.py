@@ -561,7 +561,7 @@ class TogetherSketchAndAnnotationsAuditTest(unittest.TestCase):
         import sketch
         import together
         s = load_server()
-        self.assertEqual(s.VERSION, "5.0.3")
+        self.assertEqual(s.VERSION, "5.1.0")
         self.assertFalse(hasattr(s, "_related_album_songs"))
         self.assertEqual(len(s.TOOLS), 83)
         for tool in (*s.TOOLS, *together.TOOLS, sketch.TOOL):

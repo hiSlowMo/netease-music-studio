@@ -27,7 +27,15 @@ from music_evidence import (
     extract_music_features,
 )
 from music_metadata import _MOOD_TAGS, preference_profile
-from music_state import BANDIT_HALF_LIVES, EVENT_ORIGINS, EXPOSURE_STAGES, FEEDBACK_WEIGHTS, RATING_TO_ACTION, TIER_ALIASES
+from music_state import (
+    BANDIT_HALF_LIVES,
+    EVENT_ORIGINS,
+    EXPOSURE_STAGES,
+    FEEDBACK_WEIGHTS,
+    RATING_TO_ACTION,
+    TIER_ALIASES,
+    normalize_agent_name,
+)
 
 ALGORITHM_VERSION = "adaptive-mmr-bandit-v4.0"
 EVIDENCE_LEVELS = frozenset({"compact", "standard", "verbose"})
@@ -647,6 +655,14 @@ def _summarize_memory(memory, *, top=8):
     }
     return {
         "feedback_events": memory["feedback_stats"],
+        "memory_sync": memory.get("memory_sync") or {
+            "last_feedback_id": None,
+            "last_feedback_at": None,
+            "last_batch_at": None,
+            "last_active_agent": None,
+            "total_feedback_events": int(memory.get("feedback_stats", {}).get("total", 0)),
+        },
+        "agent_contributions": memory.get("agent_contributions") or {},
         "channel_weights": channel_weights,
         "liked_styles": top_dim("style", True),
         "disliked_styles": top_dim("style", False),
@@ -660,8 +676,10 @@ def _summarize_memory(memory, *, top=8):
         "liked_decades": top_dim("decade", True),
         "blocked_artists": sorted(memory["blocked_artists"]),
         "blocked_song_count": len(memory["blocked_songs"]),
+        "blocked_songs": list(memory.get("blocked_song_details") or ())[:20],
         "tracked_impressions": len(memory["impressions"]),
         "tracked_pool_impressions": len(memory.get("pool_impressions") or {}),
+        "recent_batches": list(memory.get("recent_batches") or ())[:5],
         "quality_metrics": memory.get("quality_metrics", {}),
         "recent_notes": memory["recent_notes"],
     }
@@ -1560,7 +1578,7 @@ def recommend_music(core, params, *, similar_only=False, exclude_ids=(), allow_f
     if source_agent is not None:
         if not isinstance(source_agent, str) or not source_agent.strip() or len(source_agent.strip()) > 60:
             return {"error": "source_agent must be a non-empty string of up to 60 characters"}
-        source_agent = source_agent.strip()
+        source_agent = normalize_agent_name(source_agent)
 
     raw_strategy = params.get("strategy_variant")
     if raw_strategy is not None and raw_strategy not in STRATEGY_VARIANTS:
@@ -1726,9 +1744,15 @@ def _recommend_music_pinned(
     feedback_applied = None
     if inline_feedback is not None:
         if isinstance(inline_feedback, dict):
-            fb_res = record_recommendation_feedback(core, inline_feedback)
+            fb_payload = dict(inline_feedback)
+            if source_agent and not fb_payload.get("source_agent"):
+                fb_payload["source_agent"] = source_agent
+            fb_res = record_recommendation_feedback(core, fb_payload)
         else:
-            fb_res = record_recommendation_feedback(core, {"items": inline_feedback})
+            fb_payload = {"items": inline_feedback}
+            if source_agent:
+                fb_payload["source_agent"] = source_agent
+            fb_res = record_recommendation_feedback(core, fb_payload)
         if "error" in fb_res:
             return fb_res
         feedback_applied = fb_res
@@ -2968,6 +2992,9 @@ def _recommend_music_pinned(
     learned_summary["implicit_updates"] = implicit_updates
     if is_compact:
         learned_summary.pop("recent_notes", None)
+        learned_summary.pop("recent_batches", None)
+        learned_summary.pop("blocked_songs", None)
+        learned_summary.pop("agent_contributions", None)
         if isinstance(learned_summary.get("quality_metrics"), dict):
             learned_summary["quality_metrics"].pop("offline_eval", None)
     elif evidence_level == "standard" and isinstance(learned_summary.get("recent_notes"), list):
@@ -3050,6 +3077,38 @@ def _recommend_music_pinned(
             "target_wildcard_slots": wildcard_slots,
             "actual_portfolio_mix": portfolio_mix,
             "intra_list_diversity": rel_summary.get("intra_list_diversity"),
+        },
+        "shared_memory_sync": {
+            "calling_agent": source_agent,
+            **(memory.get("memory_sync") or {
+                "last_feedback_id": None,
+                "last_feedback_at": None,
+                "last_batch_at": None,
+                "last_active_agent": None,
+                "total_feedback_events": int(memory.get("feedback_stats", {}).get("total", 0)),
+            }),
+            "contributing_agents": sorted(
+                k for k in (memory.get("agent_contributions") or {}) if k != "unattributed"
+            ),
+            **(
+                {}
+                if is_compact
+                else {
+                    "recent_other_agent_notes": [
+                        {
+                            k: n[k] for k in ("feedback_id", "source_agent", "action", "rating",
+                                              "song_id", "title", "artist", "reason_tags", "note", "created_at")
+                            if k in n
+                        }
+                        for n in (memory.get("recent_notes") or ())
+                        if n.get("source_agent") and n.get("source_agent") != source_agent
+                    ][:5],
+                    "pending_unrated_batches": [
+                        b for b in (memory.get("recent_batches") or ())
+                        if int(b.get("unrated_count") or 0) > 0
+                    ][:3],
+                }
+            ),
         },
         "active_constraints": active_constraints,
     }
@@ -3318,7 +3377,7 @@ def _normalize_feedback_entry(core, raw):
     source_agent = raw.get("source_agent")
     if source_agent is not None and (not isinstance(source_agent, str) or len(source_agent.strip()) > 60):
         return None, {"error": "source_agent must be a string of up to 60 characters"}
-    source_agent = source_agent.strip() if isinstance(source_agent, str) and source_agent.strip() else None
+    source_agent = normalize_agent_name(source_agent) if isinstance(source_agent, str) and source_agent.strip() else None
 
     source_channel = raw.get("source_channel")
     if source_channel is not None and (not isinstance(source_channel, str) or len(source_channel.strip()) > 40):
@@ -3430,7 +3489,7 @@ def record_recommendation_feedback(core, params):
     top_source_agent = params.get("source_agent")
     if top_source_agent is not None and (not isinstance(top_source_agent, str) or len(top_source_agent.strip()) > 60):
         return {"error": "source_agent must be a string of up to 60 characters"}
-    top_source_agent = top_source_agent.strip() if isinstance(top_source_agent, str) and top_source_agent.strip() else None
+    top_source_agent = normalize_agent_name(top_source_agent) if isinstance(top_source_agent, str) and top_source_agent.strip() else None
 
     is_batch = "items" in params
     if is_batch:
@@ -3465,6 +3524,21 @@ def record_recommendation_feedback(core, params):
     song_ids = list(dict.fromkeys(item["song_id"] for item in parsed_items if item["song_id"] is not None))
     details_by_id = {core._positive_int(s["id"]): s for s in core._song_details(song_ids)} if song_ids else {}
     meta_by_id = core.MUSIC_METADATA.get_many(core._CORE_REF, song_ids) if song_ids else {}
+    if details_by_id:
+        try:
+            now_ts = time.time()
+            entity_rows = []
+            for sid, song_obj in details_by_id.items():
+                ident = build_song_identity(core, song_obj, song_id=sid)
+                entity_rows.append({
+                    **ident,
+                    "features": extract_music_features(meta_by_id.get(sid, {}), song_obj, now=now_ts),
+                    "metadata_provenance": {"source": "feedback_catalog_lookup", "updated_at": round(now_ts, 3)},
+                })
+            if entity_rows:
+                core.MUSIC_STATE.upsert_song_entities(entity_rows, now=now_ts)
+        except (OSError, sqlite3.Error):
+            pass
 
     results = []
     dedup_count = 0
@@ -3560,7 +3634,7 @@ def get_taste_memory(core, params):
     return out
 
 
-def record_implicit_action(core, action, song_ids, *, dedupe_window=0.0):
+def record_implicit_action(core, action, song_ids, *, dedupe_window=0.0, source_agent=None, request_id=None):
     """Best-effort implicit learning hook for delivery exposure, audition, and like.
 
     Playlist removals MUST NEVER generate negative taste feedback.
@@ -3577,6 +3651,7 @@ def record_implicit_action(core, action, song_ids, *, dedupe_window=0.0):
             clean_ids.append(song_id)
     if not clean_ids:
         return
+    clean_agent = normalize_agent_name(source_agent)
 
     if action in ("delivered", "impression"):
         items = []
@@ -3597,7 +3672,8 @@ def record_implicit_action(core, action, song_ids, *, dedupe_window=0.0):
                 with core.MUSIC_STATE.connect(immediate=True) as conn:
                     core.MUSIC_STATE._advance_exposure_stage_conn(
                         conn, str(owner), stage=action, now=time.time(),
-                        song_id=song_id, create_if_missing=False,
+                        request_id=request_id, song_id=song_id,
+                        source_agent=clean_agent, create_if_missing=False,
                     )
         except (OSError, sqlite3.Error, ValueError):
             return
@@ -3616,6 +3692,7 @@ def record_implicit_action(core, action, song_ids, *, dedupe_window=0.0):
             core.MUSIC_STATE.record_feedback(
                 owner, action, song_id=song_id, styles=styles, moods=moods,
                 language=meta.get("language"), origin="implicit",
+                request_id=request_id, source_agent=clean_agent,
             )
         except (OSError, sqlite3.Error, ValueError):
             return
@@ -3913,6 +3990,12 @@ def get_recommendation_history(core, params):
     include_candidates = params.get("include_candidates", False)
     if type(include_candidates) is not bool:
         return {"error": "include_candidates must be a boolean"}
+    source_agent = params.get("source_agent")
+    if source_agent is not None and (not isinstance(source_agent, str) or len(source_agent.strip()) > 60):
+        return {"error": "source_agent must be a string of up to 60 characters"}
+    exclude_source_agent = params.get("exclude_source_agent")
+    if exclude_source_agent is not None and (not isinstance(exclude_source_agent, str) or len(exclude_source_agent.strip()) > 60):
+        return {"error": "exclude_source_agent must be a string of up to 60 characters"}
     limit = core._bounded_int(params.get("limit"), 20, 1, 100)
     offset = core._bounded_int(params.get("offset"), 0, 0, 10000)
 
@@ -3920,7 +4003,8 @@ def get_recommendation_history(core, params):
         res = core.MUSIC_STATE.get_recommendation_history(
             owner, since=since, until=until, song_id=song_id,
             request_id=params.get("request_id"), batch_id=params.get("batch_id"),
-            stage=stage, unrated_only=unrated_only, include_candidates=include_candidates,
+            stage=stage, source_agent=source_agent, exclude_source_agent=exclude_source_agent,
+            unrated_only=unrated_only, include_candidates=include_candidates,
             limit=limit, offset=offset,
         )
         # Attach cached title/artist from song_entities when present (zero extra network calls).
@@ -3962,15 +4046,28 @@ def get_feedback_history(core, params):
     event_origin = params.get("event_origin")
     if event_origin is not None and event_origin not in EVENT_ORIGINS:
         return {"error": f"event_origin must be one of: {', '.join(sorted(EVENT_ORIGINS))}"}
+    since_feedback_id = None
+    if params.get("since_feedback_id") not in (None, ""):
+        raw_sfid = params.get("since_feedback_id")
+        if isinstance(raw_sfid, bool) or not isinstance(raw_sfid, int) or raw_sfid < 0:
+            return {"error": "since_feedback_id must be a non-negative integer"}
+        since_feedback_id = raw_sfid
+    source_agent = params.get("source_agent")
+    if source_agent is not None and (not isinstance(source_agent, str) or len(source_agent.strip()) > 60):
+        return {"error": "source_agent must be a string of up to 60 characters"}
+    exclude_source_agent = params.get("exclude_source_agent")
+    if exclude_source_agent is not None and (not isinstance(exclude_source_agent, str) or len(exclude_source_agent.strip()) > 60):
+        return {"error": "exclude_source_agent must be a string of up to 60 characters"}
     limit = core._bounded_int(params.get("limit"), 30, 1, 100)
     offset = core._bounded_int(params.get("offset"), 0, 0, 10000)
 
     try:
         res = core.MUSIC_STATE.get_feedback_history(
-            owner, since=since, until=until, song_id=song_id,
+            owner, since=since, until=until, since_feedback_id=since_feedback_id, song_id=song_id,
             request_id=params.get("request_id"), impression_id=params.get("impression_id"),
             action=action, origin=origin, event_origin=event_origin,
-            source_agent=params.get("source_agent"), limit=limit, offset=offset,
+            source_agent=source_agent, exclude_source_agent=exclude_source_agent,
+            limit=limit, offset=offset,
         )
     except (OSError, sqlite3.Error) as exc:
         return {"error": f"Could not read feedback history: {exc}"}
