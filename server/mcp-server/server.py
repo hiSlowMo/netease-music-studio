@@ -76,7 +76,7 @@ from recommender import (
 )
 from together.lyrics import lines_at, timed_lines
 
-VERSION = "5.2.1"
+VERSION = "5.2.2"
 
 # --- .env loading ---
 _DOTENV_PATH = None

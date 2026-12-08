@@ -1769,6 +1769,7 @@ class MusicState:
             "positive_song_ids": [],
             "negative_song_ids": [],
             "disliked_songs": set(),
+            "disliked_song_details": [],
             "blocked_songs": set(),
             "blocked_song_details": [],
             "blocked_artists": set(),
@@ -1957,8 +1958,8 @@ class MusicState:
 
             if include_quality_metrics:
                 all_fb_chron = conn.execute("""
-                    SELECT created_at, action, song_id, artist, style, mood, language, decade, source,
-                           weight, reason_tags, scope, origin,
+                    SELECT id, created_at, action, rating, song_id, artist, style, mood, language, decade, source,
+                           weight, reason_tags, scope, note, source_agent, origin,
                            artists_json, styles_json, moods_json, sources_json
                     FROM rec_feedback WHERE owner = ? ORDER BY created_at ASC, id ASC
                 """, (owner,)).fetchall()
@@ -1970,13 +1971,15 @@ class MusicState:
                     "mean_positive_score": None, "mean_negative_score": None, "pairwise_auc": None,
                 }
                 fb_for_ids = conn.execute("""
-                    SELECT song_id, action, weight, origin FROM rec_feedback
+                    SELECT id, created_at, song_id, action, rating, artist, scope, note, source_agent, weight, origin
+                    FROM rec_feedback
                     WHERE owner = ? AND origin = 'explicit' AND song_id IS NOT NULL
                     ORDER BY created_at DESC, id DESC
                 """, (owner,)).fetchall()
 
             pos_ids, neg_ids = [], []
             disliked_songs = set()
+            disliked_song_rows = []
             seen_latest = set()
             for row in fb_for_ids:
                 if row["origin"] != "explicit" or not row["song_id"]:
@@ -1999,6 +2002,11 @@ class MusicState:
                         pos_ids.append(sid)
                 elif w <= -0.8:
                     disliked_songs.add(sid)
+                    if len(disliked_song_rows) < 50:
+                        disliked_song_rows.append((
+                            sid, row["id"], act, row["rating"], row["scope"] or "full",
+                            row["artist"], row["note"], row["source_agent"], float(row["created_at"]),
+                        ))
                     if len(neg_ids) < 30:
                         neg_ids.append(sid)
 
@@ -2019,7 +2027,7 @@ class MusicState:
 
             entity_lookup_ids = {
                 str(r["song_id"]) for r in (*note_rows, *fb_rows) if r["song_id"]
-            } | {str(bsid) for bsid, _, _ in blocked_song_rows[:30]}
+            } | {str(bsid) for bsid, _, _ in blocked_song_rows[:30]} | {str(row[0]) for row in disliked_song_rows}
             ent_titles = {}
             if entity_lookup_ids:
                 id_list = list(entity_lookup_ids)
@@ -2065,6 +2073,29 @@ class MusicState:
                 item["note"] = b_note
             blocked_song_details.append(item)
 
+        disliked_song_details = []
+        for dsid, dfb_id, dact, drating, dscope, dart, dnote, dagent, dts in disliked_song_rows:
+            ent = ent_titles.get(str(dsid))
+            item = {
+                "song_id": dsid,
+                "feedback_id": dfb_id,
+                "action": dact,
+                "scope": dscope,
+                "created_at": dts,
+            }
+            if drating is not None:
+                item["rating"] = drating
+            if ent and ent[0] and ent[0] != "?":
+                item["title"] = ent[0]
+            resolved_art = dart or (ent[1] if ent and ent[1] and ent[1] != "?" else None)
+            if resolved_art:
+                item["artist"] = resolved_art
+            if dagent:
+                item["source_agent"] = dagent
+            if dnote:
+                item["note"] = dnote
+            disliked_song_details.append(item)
+
         exp_total = int(stats_row["exp"] or 0)
         exp_pos = int(stats_row["exp_pos"] or 0)
         exp_neg = int(stats_row["exp_neg"] or 0)
@@ -2078,6 +2109,7 @@ class MusicState:
             "positive_song_ids": pos_ids,
             "negative_song_ids": neg_ids,
             "disliked_songs": disliked_songs,
+            "disliked_song_details": disliked_song_details,
             "blocked_songs": blocked_songs,
             "blocked_song_details": blocked_song_details,
             "blocked_artists": blocked_artists,

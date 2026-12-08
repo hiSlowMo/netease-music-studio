@@ -104,8 +104,8 @@ class AdaptiveRecommenderTest(unittest.TestCase):
         self.fm_songs = [shared]
 
         out = self.s.recommend_music({"limit": 5})
-        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.2")
-        self.assertEqual(out["server_version"], "5.2.1")
+        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.3")
+        self.assertEqual(out["server_version"], "5.2.2")
         self.assertEqual(out["song_ids"][0], 101)
         top = out["recommendations"][0]
         self.assertEqual(set(top["sources"]), {"daily", "similar", "private_radar", "personal_fm"})
@@ -916,8 +916,8 @@ class AdaptiveRecommenderTest(unittest.TestCase):
             "wildcard_slots": 0,
             "track_impressions": False,
         })
-        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.2")
-        self.assertEqual(out["server_version"], "5.2.1")
+        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.3")
+        self.assertEqual(out["server_version"], "5.2.2")
         artists = [item["artists"] for item in out["recommendations"]]
         self.assertLessEqual(artists.count("Japanese Football"), 1)
         self.assertNotIn(9600, out["song_ids"])
@@ -952,10 +952,10 @@ class AdaptiveRecommenderTest(unittest.TestCase):
         self.assertEqual(round2["decision_context"]["active_constraints"]["exclude_song_ids"], round1["song_ids"])
 
         # 4. Version visibility across read-only profile & ledger tools.
-        self.assertEqual(self.s.get_taste_memory({})["server_version"], "5.2.1")
-        self.assertEqual(self.s.get_recommendation_history({})["server_version"], "5.2.1")
-        self.assertEqual(self.s.get_feedback_history({})["server_version"], "5.2.1")
-        self.assertEqual(self.s.get_user_taste_profile({})["server_version"], "5.2.1")
+        self.assertEqual(self.s.get_taste_memory({})["server_version"], "5.2.2")
+        self.assertEqual(self.s.get_recommendation_history({})["server_version"], "5.2.2")
+        self.assertEqual(self.s.get_feedback_history({})["server_version"], "5.2.2")
+        self.assertEqual(self.s.get_user_taste_profile({})["server_version"], "5.2.2")
 
     def test_v5_2_1_explicit_disliked_song_hard_excluded_without_harming_artist_and_unblockable(self):
         loved_seed = _song(9700, "this girl", "elijah who", "Gentle Boy")
@@ -993,13 +993,52 @@ class AdaptiveRecommenderTest(unittest.TestCase):
         self.assertIn(9702, out["song_ids"])
         self.assertIn(9704, out["song_ids"])
         self.assertGreaterEqual(out["filtered"]["explicitly_disliked"], 2)
-        self.assertEqual(self.s.get_taste_memory({})["disliked_song_count"], 1)
+        mem = self.s.get_taste_memory({})
+        self.assertEqual(mem["disliked_song_count"], 1)
+        self.assertEqual(len(mem["disliked_songs"]), 1)
+        self.assertEqual(mem["disliked_songs"][0]["song_id"], 9701)
+        self.assertEqual(mem["disliked_songs"][0]["title"], "hitchuwithdawork")
+        self.assertEqual(mem["disliked_songs"][0]["artist"], "elijah who")
+        self.assertEqual(mem["disliked_songs"][0]["rating"], 2)
 
         # Explicitly unblocking lifts the hard exclusion immediately.
         self.s.record_recommendation_feedback({"song_id": 9701, "action": "unblock"})
         self.assertEqual(self.s.get_taste_memory({})["disliked_song_count"], 0)
+        self.assertEqual(self.s.get_taste_memory({})["disliked_songs"], [])
         after_unblock = self.s.recommend_music({"limit": 5, "wildcard_slots": 0, "track_impressions": False})
         self.assertIn(9701, after_unblock["song_ids"])
+
+    def test_v5_2_2_secondary_artist_work_dedupe_and_seed_adjacent_tier_balance(self):
+        # 1. Secondary-artist work-key dedupe: same work credited as "elijah who" vs "cherishtoopain, elijah who"
+        #    MUST collapse into a single entry across recommendations + candidate_pool.
+        seed_track = _song(9800, "this girl", "elijah who", "Gentle Boy")
+        dup_solo = _song(9801, "i'm tired of feeling this way", "elijah who", "Solo EP")
+        dup_collab = {
+            "id": 9802,
+            "name": "I'm tired of feeling this way",
+            "ar": [{"name": "cherishtoopain"}, {"name": "elijah who"}],
+            "al": {"name": "Reupload Single"},
+        }
+        fresh_lofi = [_song(9810 + i, f"Quiet Beat {i}", f"LoFiNew{i}", f"LoFiAlb{i}") for i in range(8)]
+        self.catalog[9800] = seed_track
+        self.similar_map[9800] = [dup_solo, dup_collab] + fresh_lofi
+        for sid in [9800, 9801, 9802, *(s["id"] for s in fresh_lofi)]:
+            self.wiki_map[sid] = _wiki(styles=["电子-Lo-Fi"], tags=["安静", "治愈"], language="英语", bpm=82)
+        # Positive explicit feedback gives modest positive Lo-Fi affinity + elijah who artist affinity.
+        self.s.record_recommendation_feedback({"song_id": 9800, "rating": 5, "scope": "full"})
+
+        out = self.s.recommend_music({
+            "limit": 8,
+            "seed_song_ids": [9800],
+            "wildcard_slots": 0,
+            "candidate_pool_size": 10,
+            "track_impressions": False,
+        })
+        all_ids = set(out["song_ids"]) | {c["id"] for c in out["candidate_pool"]}
+        # At most ONE of (9801, 9802) can appear across both picks and candidate_pool!
+        self.assertLessEqual(len({9801, 9802} & all_ids), 1)
+        # Unfamiliar single-channel similar artists stay in 'adjacent' (not over-promoted to 'verified').
+        self.assertGreaterEqual(out["portfolio_mix"]["adjacent"], 3)
 
 
 if __name__ == "__main__":

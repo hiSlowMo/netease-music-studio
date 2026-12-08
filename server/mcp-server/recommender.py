@@ -37,7 +37,7 @@ from music_state import (
     normalize_agent_name,
 )
 
-ALGORITHM_VERSION = "adaptive-mmr-bandit-v4.2"
+ALGORITHM_VERSION = "adaptive-mmr-bandit-v4.3"
 EVIDENCE_LEVELS = frozenset({"compact", "standard", "verbose"})
 STRATEGY_VARIANTS = frozenset({"mcp_raw", "llm_reranked", "llm_curated"})
 
@@ -215,7 +215,8 @@ def _work_keys(title, artist_list, *, aliases=()):
         canon_title = _canonical_title(raw_t)
         if not canon_title or (len(canon_title) == 1 and canon_title.isascii()):
             continue
-        keys.add((canon_title, norm_artists[0]))
+        for art in norm_artists[:3]:
+            keys.add((canon_title, art))
         if len(norm_artists) > 1:
             keys.add((canon_title, tuple(sorted(set(norm_artists)))))
     return keys
@@ -680,6 +681,7 @@ def _summarize_memory(memory, *, top=8):
         "blocked_song_count": len(memory["blocked_songs"]),
         "disliked_song_count": len(memory.get("disliked_songs") or ()),
         "blocked_songs": list(memory.get("blocked_song_details") or ())[:20],
+        "disliked_songs": list(memory.get("disliked_song_details") or ())[:50],
         "tracked_impressions": len(memory["impressions"]),
         "tracked_pool_impressions": len(memory.get("pool_impressions") or {}),
         "recent_batches": list(memory.get("recent_batches") or ())[:5],
@@ -1033,9 +1035,12 @@ def _classify_tier(cand, known_exact, known_families, genre, bandit, *,
             return "verified"
         if cross_paradigm:
             return "verified"
-        if specific_style_verified and (learned_aff >= 0.22 or (profile_score >= 0.45 and learned_aff >= 0.05)):
-            return "verified"
-        if "similar" in sources and (learned_aff >= 0.25 or (seed_style_overlap and learned_aff >= 0.05)):
+        if not seed_focused:
+            if specific_style_verified and (learned_aff >= 0.28 or (profile_score >= 0.60 and learned_aff >= 0.12)):
+                return "verified"
+            if "similar" in sources and (learned_aff >= 0.35 or (seed_style_overlap and learned_aff >= 0.15)):
+                return "verified"
+        elif specific_style_verified and learned_aff >= 0.65:
             return "verified"
 
     # 3. Adjacent: neighboring deep-dive, broad-family feeds, new-artist similar songs, related albums, llm_candidates.
@@ -3115,11 +3120,14 @@ def _recommend_music_pinned(
         learned_summary.pop("recent_notes", None)
         learned_summary.pop("recent_batches", None)
         learned_summary.pop("blocked_songs", None)
+        learned_summary.pop("disliked_songs", None)
         learned_summary.pop("agent_contributions", None)
         if isinstance(learned_summary.get("quality_metrics"), dict):
             learned_summary["quality_metrics"].pop("offline_eval", None)
-    elif evidence_level == "standard" and isinstance(learned_summary.get("recent_notes"), list):
-        learned_summary["recent_notes"] = learned_summary["recent_notes"][:3]
+    elif evidence_level == "standard":
+        learned_summary.pop("disliked_songs", None)
+        if isinstance(learned_summary.get("recent_notes"), list):
+            learned_summary["recent_notes"] = learned_summary["recent_notes"][:3]
 
     # Build concise LLM decision_context brief (Section 9).
     channel_hits = Counter(src for item in selected for src in item["sources"])

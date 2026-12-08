@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.2.2] - 2026-12-08
+
+### Fixed
+- **Secondary-Artist Work-Key Deduplication (`adaptive-mmr-bandit-v4.3`)**: `_work_keys()` now indexes `(canonical_title, artist)` across up to the first 3 credited artists (not only primary artist index 0), eliminating duplicate re-uploads or collaboration re-orderings (e.g. `i'm tired of feeling this way - elijah who` vs `I'm tired of feeling this way - cherishtoopain, elijah who`) across candidate ingestion, MMR, `candidate_pool`, heard checks, and disliked-song exclusion.
+- **Preserved `adjacent` Tier Ratio in Explicit-Seed Runs**: Tightened single-channel unfamiliar-artist `similar` promotion into `verified` during explicit-seed runs so unfamiliar neighboring discoveries stay in `adjacent` instead of over-promoting into `verified`, restoring balanced `verified / adjacent / wildcard` mixes alongside seed-context isolation.
+
+### Added
+- **Auditable `disliked_songs` List in Taste Memory**: Added `disliked_songs` (up to 50 most recent active explicit negative-verdict tracks with `song_id`, `feedback_id`, `action`, `rating`, `scope`, `title`, `artist`, `source_agent`, `note`, `created_at`) to `get_taste_memory`, `get_user_taste_profile`, and `recommend_music(evidence_level="verbose")` while keeping `compact`/`standard` recommendation payloads lean.
+
 ## [5.2.1] - 2026-12-08
 
 ### Fixed
