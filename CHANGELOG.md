@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.2.1] - 2026-12-08
+
+### Fixed
+- **Hard Exclusion of Explicitly Disliked / Vetoed Songs (`adaptive-mmr-bandit-v4.2`)**: Any song whose latest explicit feedback verdict is negative (`dislike` / `veto` / `less_like_this` / `block_song`, `weight <= -0.8`, excluding zero-weight `playlist_rotation`/`system_cleanup` events) is now hard-excluded from both `recommendations` and `candidate_pool` — including alternate catalog editions matching its canonical work key — without harming `scope="song"` artist or style preferences (stopping explicitly rejected tracks like `elijah who - hitchuwithdawork` from resurrecting via positive artist affinity). Re-rating the track positively or calling `action="unblock"` / deleting the feedback row immediately lifts the exclusion. Surfaced `disliked_song_count` in taste memory and `filtered.explicitly_disliked` in `recommend_music`.
+- **Universal Per-Artist Hard Cap (`<= 2` even for `focus_artists`)**: Capped `focus_artists` at a maximum of 2 tracks per batch in both `_mmr_rerank()` and `_select_balanced_pool()` (while keeping non-focus artists preferred at `<= 1` and hard-capped at `<= 2`), so no single artist — focused or not — can occupy 3+ slots in a recommendation list while other eligible artists exist.
+
 ## [5.2.0] - 2026-12-08
 
 ### Fixed

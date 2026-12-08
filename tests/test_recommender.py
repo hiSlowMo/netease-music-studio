@@ -104,8 +104,8 @@ class AdaptiveRecommenderTest(unittest.TestCase):
         self.fm_songs = [shared]
 
         out = self.s.recommend_music({"limit": 5})
-        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.1")
-        self.assertEqual(out["server_version"], "5.2.0")
+        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.2")
+        self.assertEqual(out["server_version"], "5.2.1")
         self.assertEqual(out["song_ids"][0], 101)
         top = out["recommendations"][0]
         self.assertEqual(set(top["sources"]), {"daily", "similar", "private_radar", "personal_fm"})
@@ -916,22 +916,22 @@ class AdaptiveRecommenderTest(unittest.TestCase):
             "wildcard_slots": 0,
             "track_impressions": False,
         })
-        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.1")
-        self.assertEqual(out["server_version"], "5.2.0")
+        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.2")
+        self.assertEqual(out["server_version"], "5.2.1")
         artists = [item["artists"] for item in out["recommendations"]]
         self.assertLessEqual(artists.count("Japanese Football"), 1)
         self.assertNotIn(9600, out["song_ids"])
 
-        # Explicitly focusing an artist still allows multiple tracks from that artist.
+        # Explicitly focusing an artist prioritizes it up to 2 tracks, but NEVER allows 3+ slots!
         focused = self.s.recommend_music({
-            "limit": 6,
+            "limit": 8,
             "seed_song_ids": [9500],
             "focus_artists": ["Japanese Football"],
             "wildcard_slots": 0,
             "track_impressions": False,
         })
         focused_artists = [item["artists"] for item in focused["recommendations"]]
-        self.assertGreaterEqual(focused_artists.count("Japanese Football"), 2)
+        self.assertEqual(focused_artists.count("Japanese Football"), 2)
 
         # 3. Stateless cross-round deduplication via exclude_song_ids when track_impressions=False.
         round1 = self.s.recommend_music({
@@ -952,10 +952,54 @@ class AdaptiveRecommenderTest(unittest.TestCase):
         self.assertEqual(round2["decision_context"]["active_constraints"]["exclude_song_ids"], round1["song_ids"])
 
         # 4. Version visibility across read-only profile & ledger tools.
-        self.assertEqual(self.s.get_taste_memory({})["server_version"], "5.2.0")
-        self.assertEqual(self.s.get_recommendation_history({})["server_version"], "5.2.0")
-        self.assertEqual(self.s.get_feedback_history({})["server_version"], "5.2.0")
-        self.assertEqual(self.s.get_user_taste_profile({})["server_version"], "5.2.0")
+        self.assertEqual(self.s.get_taste_memory({})["server_version"], "5.2.1")
+        self.assertEqual(self.s.get_recommendation_history({})["server_version"], "5.2.1")
+        self.assertEqual(self.s.get_feedback_history({})["server_version"], "5.2.1")
+        self.assertEqual(self.s.get_user_taste_profile({})["server_version"], "5.2.1")
+
+    def test_v5_2_1_explicit_disliked_song_hard_excluded_without_harming_artist_and_unblockable(self):
+        loved_seed = _song(9700, "this girl", "elijah who", "Gentle Boy")
+        disliked_track = _song(9701, "hitchuwithdawork", "elijah who", "Beats")
+        good_sibling = _song(9702, "we used to talk every night", "elijah who", "Gentle Boy")
+        disliked_remaster = _song(9703, "hitchuwithdawork (Remastered)", "elijah who", "Beats Deluxe")
+        rotation_song = _song(9704, "Rotated Safe Track", "ChillAct", "CalmLP")
+        self.catalog.update({
+            9700: loved_seed,
+            9701: disliked_track,
+            9702: good_sibling,
+            9703: disliked_remaster,
+            9704: rotation_song,
+        })
+        for sid in (9700, 9701, 9702, 9703, 9704):
+            self.wiki_map[sid] = _wiki(styles=["电子-Lo-Fi"], tags=["安静", "治愈"], language="纯音乐", bpm=82)
+
+        # User loves elijah who, dislikes ONE song (scope='song'), and rotates out another with playlist_rotation.
+        self.s.record_recommendation_feedback({"song_id": 9700, "rating": 5, "scope": "full"})
+        self.s.record_recommendation_feedback({
+            "song_id": 9701, "rating": 2, "scope": "song", "note": "这首不是很好，不伤艺人",
+        })
+        self.s.record_recommendation_feedback({
+            "song_id": 9704, "action": "dislike", "event_origin": "playlist_rotation",
+        })
+
+        self.daily_songs = [disliked_track, disliked_remaster, good_sibling, rotation_song]
+        self.radar_songs = [disliked_track, good_sibling]
+
+        out = self.s.recommend_music({"limit": 5, "wildcard_slots": 0, "track_impressions": False})
+        all_returned = set(out["song_ids"]) | {c["id"] for c in out["candidate_pool"]}
+        # Disliked song AND its remaster MUST NOT resurrect, while elijah who's sibling & playlist_rotation track stay!
+        self.assertNotIn(9701, all_returned)
+        self.assertNotIn(9703, all_returned)
+        self.assertIn(9702, out["song_ids"])
+        self.assertIn(9704, out["song_ids"])
+        self.assertGreaterEqual(out["filtered"]["explicitly_disliked"], 2)
+        self.assertEqual(self.s.get_taste_memory({})["disliked_song_count"], 1)
+
+        # Explicitly unblocking lifts the hard exclusion immediately.
+        self.s.record_recommendation_feedback({"song_id": 9701, "action": "unblock"})
+        self.assertEqual(self.s.get_taste_memory({})["disliked_song_count"], 0)
+        after_unblock = self.s.recommend_music({"limit": 5, "wildcard_slots": 0, "track_impressions": False})
+        self.assertIn(9701, after_unblock["song_ids"])
 
 
 if __name__ == "__main__":

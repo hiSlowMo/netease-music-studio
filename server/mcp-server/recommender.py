@@ -37,7 +37,7 @@ from music_state import (
     normalize_agent_name,
 )
 
-ALGORITHM_VERSION = "adaptive-mmr-bandit-v4.1"
+ALGORITHM_VERSION = "adaptive-mmr-bandit-v4.2"
 EVIDENCE_LEVELS = frozenset({"compact", "standard", "verbose"})
 STRATEGY_VARIANTS = frozenset({"mcp_raw", "llm_reranked", "llm_curated"})
 
@@ -678,6 +678,7 @@ def _summarize_memory(memory, *, top=8):
         "liked_decades": top_dim("decade", True),
         "blocked_artists": sorted(memory["blocked_artists"]),
         "blocked_song_count": len(memory["blocked_songs"]),
+        "disliked_song_count": len(memory.get("disliked_songs") or ()),
         "blocked_songs": list(memory.get("blocked_song_details") or ())[:20],
         "tracked_impressions": len(memory["impressions"]),
         "tracked_pool_impressions": len(memory.get("pool_impressions") or {}),
@@ -1086,7 +1087,7 @@ def _select_balanced_pool(remaining, *, pool_size, selected, mode, genre, focus_
         if relaxed:
             return True
         primary_artist = cand["artist_list"][0].casefold() if cand["artist_list"] else ""
-        if primary_artist and primary_artist not in focus_artist_keys and artist_counts[primary_artist] >= 2:
+        if primary_artist and artist_counts[primary_artist] >= 2:
             return False
         return True
 
@@ -1308,28 +1309,28 @@ def _mmr_rerank(scored_candidates, *, limit, mode, genre, focus_artist_keys, day
             if non_inst:
                 pool = non_inst
 
-        # Strict per-artist diversity cap for non-focus artists:
-        # 1) Keep <= 1 track per non-focus artist whenever another distinct artist exists in the slot pool;
-        # 2) Fall back to <= 2 max only if no fresh artist exists, never letting one non-focus artist take 3+ slots
-        #    while any other artist with < 2 tracks remains available.
-        def _within_artist_cap(cand, cap):
+        # Strict per-artist diversity cap across ALL artists:
+        # - Non-focus artists: prefer <= 1 track per batch, hard ceiling <= 2 only if no fresh artist exists.
+        # - Focus artists: prioritized up to <= 2 tracks per batch (never 3+ while any artist < 2 exists).
+        def _within_artist_cap(cand, non_focus_cap, focus_cap=2):
             pa = cand["artist_list"][0].casefold() if cand["artist_list"] else ""
-            if not pa or pa in focus_artist_keys:
+            if not pa:
                 return True
+            cap = focus_cap if pa in focus_artist_keys else non_focus_cap
             return artist_counts[pa] < cap
 
-        capped_1 = [c for c in pool if _within_artist_cap(c, 1)]
-        if capped_1:
-            pool = capped_1
+        capped_primary = [c for c in pool if _within_artist_cap(c, non_focus_cap=1, focus_cap=2)]
+        if capped_primary:
+            pool = capped_primary
         else:
-            capped_2 = [c for c in pool if _within_artist_cap(c, 2)]
+            capped_2 = [c for c in pool if _within_artist_cap(c, non_focus_cap=2, focus_cap=2)]
             if capped_2:
                 pool = capped_2
             else:
                 broad = active if is_wild_slot else (non_wild_active or active)
                 if seed_focused and not is_wild_slot:
                     broad = [c for c in broad if not c.get("_seed_unrelated")] or broad
-                broad_cap2 = [c for c in broad if _within_artist_cap(c, 2)]
+                broad_cap2 = [c for c in broad if _within_artist_cap(c, non_focus_cap=2, focus_cap=2)]
                 if broad_cap2:
                     pool = broad_cap2
 
@@ -1841,6 +1842,7 @@ def _recommend_music_pinned(
         "category_cooldowns": {},
         "positive_song_ids": [],
         "negative_song_ids": [],
+        "disliked_songs": set(),
         "blocked_songs": set(),
         "blocked_artists": set(),
         "feedback_stats": {"total": 0, "explicit": 0, "implicit": 0, "positive": 0, "negative": 0},
@@ -1929,6 +1931,7 @@ def _recommend_music_pinned(
     )
 
     blocked_songs = set(memory["blocked_songs"])
+    disliked_songs = set(memory.get("disliked_songs") or ()) - blocked_songs
     blocked_artists = set(memory["blocked_artists"])
     avoid_artist_keys = {a.casefold() for a in avoid_artists}
     focus_artist_keys = {a.casefold() for a in focus_artists}
@@ -2087,9 +2090,29 @@ def _recommend_music_pinned(
     filtered_non_music = set()
     filtered_excluded = set()
     filtered_blocked = set()
+    filtered_disliked = set()
     filtered_avoided = set()
     filtered_recent_exposures = set()
     excluded = set(exclude_ids)
+    rejected_work_keys = set()
+    rejected_ids = list(blocked_songs | disliked_songs)
+    if rejected_ids:
+        for rsid in rejected_ids:
+            robj = fb_details.get(rsid) or _known_song_obj(rsid)
+            if robj:
+                rejected_work_keys.update(
+                    _work_keys(robj.get("name"), core._song_artist_names(robj), aliases=extract_aliases(robj))
+                )
+        if os.path.isfile(core.MUSIC_STATE.path):
+            try:
+                for ent in core.MUSIC_STATE.get_song_entities(rejected_ids[:200]).values():
+                    title = ent.get("title")
+                    art_str = ent.get("artist") or ""
+                    arts = [a.strip() for a in str(art_str).split(",") if a.strip()]
+                    if title and title != "?" and arts:
+                        rejected_work_keys.update(_work_keys(title, arts))
+            except (OSError, sqlite3.Error):
+                pass
     source_count = 0
     bandit_sources = memory["bandit"].get("source", {})
 
@@ -2105,6 +2128,9 @@ def _recommend_music_pinned(
             return
         if song_id in blocked_songs:
             filtered_blocked.add(song_id)
+            return
+        if song_id in disliked_songs:
+            filtered_disliked.add(song_id)
             return
         if song_id in recent_exposed_ids:
             filtered_recent_exposures.add(song_id)
@@ -2130,6 +2156,9 @@ def _recommend_music_pinned(
             filtered_duplicate_versions.add(song_id)
             return
         cand_wkeys = _work_keys(raw_title, artist_list, aliases=extract_aliases(song))
+        if cand_wkeys and rejected_work_keys.intersection(cand_wkeys):
+            filtered_disliked.add(song_id)
+            return
         if not include_heard:
             if song_id in known_ids:
                 filtered_heard_ids.add(song_id)
@@ -3294,6 +3323,7 @@ def _recommend_music_pinned(
         "recent_exposures": len(filtered_recent_exposures),
         "already_in_target": len(filtered_excluded),
         "blocked": len(filtered_blocked),
+        "explicitly_disliked": len(filtered_disliked),
         "avoided_artist": len(filtered_avoided),
         "below_quality_floor": quality_filtered,
     }

@@ -1768,6 +1768,7 @@ class MusicState:
             "category_cooldowns": {},
             "positive_song_ids": [],
             "negative_song_ids": [],
+            "disliked_songs": set(),
             "blocked_songs": set(),
             "blocked_song_details": [],
             "blocked_artists": set(),
@@ -1969,27 +1970,37 @@ class MusicState:
                     "mean_positive_score": None, "mean_negative_score": None, "pairwise_auc": None,
                 }
                 fb_for_ids = conn.execute("""
-                    SELECT song_id, weight, origin FROM rec_feedback
+                    SELECT song_id, action, weight, origin FROM rec_feedback
                     WHERE owner = ? AND origin = 'explicit' AND song_id IS NOT NULL
-                    ORDER BY created_at DESC, id DESC LIMIT 200
+                    ORDER BY created_at DESC, id DESC
                 """, (owner,)).fetchall()
 
             pos_ids, neg_ids = [], []
-            seen_pos, seen_neg = set(), set()
+            disliked_songs = set()
+            seen_latest = set()
             for row in fb_for_ids:
                 if row["origin"] != "explicit" or not row["song_id"]:
+                    continue
+                act = row["action"]
+                if act in ("delivered", "impression", "audition"):
                     continue
                 try:
                     sid = int(row["song_id"])
                 except ValueError:
                     continue
+                if sid in seen_latest:
+                    continue
+                seen_latest.add(sid)
                 w = float(row["weight"] or 0.0)
-                if w >= 0.8 and sid not in seen_pos and sid not in seen_neg and len(pos_ids) < 30:
-                    seen_pos.add(sid)
-                    pos_ids.append(sid)
-                elif w <= -0.8 and sid not in seen_neg and sid not in seen_pos and len(neg_ids) < 30:
-                    seen_neg.add(sid)
-                    neg_ids.append(sid)
+                if act == "unblock":
+                    continue
+                if w >= 0.8:
+                    if len(pos_ids) < 30:
+                        pos_ids.append(sid)
+                elif w <= -0.8:
+                    disliked_songs.add(sid)
+                    if len(neg_ids) < 30:
+                        neg_ids.append(sid)
 
             note_rows = conn.execute(
                 "SELECT id AS feedback_id, action, rating, song_id, artist, style, mood, reason_tags, scope, note, "
@@ -2066,6 +2077,7 @@ class MusicState:
             "category_cooldowns": category_cooldowns,
             "positive_song_ids": pos_ids,
             "negative_song_ids": neg_ids,
+            "disliked_songs": disliked_songs,
             "blocked_songs": blocked_songs,
             "blocked_song_details": blocked_song_details,
             "blocked_artists": blocked_artists,
