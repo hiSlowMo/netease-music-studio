@@ -134,17 +134,21 @@ def evaluate_offline_history(state, owner, *, now=None):
             FROM rec_exposure_events WHERE owner = ? ORDER BY created_at DESC
         """, (owner,)).fetchall()
 
-    # Separate explicit vs implicit feedback strictly!
+    # Separate explicit vs implicit feedback strictly; resolve latest explicit feedback per song!
     explicit_fb = [r for r in fb_rows if r["origin"] == "explicit" and r["action"] not in ("unblock", "delivered", "impression", "audition")]
     implicit_fb = [r for r in fb_rows if r["origin"] != "explicit" and r["action"] not in ("unblock", "delivered", "impression", "audition")]
 
+    latest_explicit_by_song = {}
+    for r in explicit_fb:
+        if r["song_id"]:
+            latest_explicit_by_song[str(r["song_id"])] = r
     exp_pos_songs = {
-        str(r["song_id"]) for r in explicit_fb
-        if r["song_id"] and (float(r["weight"] or 0) > 0.3 or (r["rating"] is not None and int(r["rating"]) >= 4))
+        sid for sid, r in latest_explicit_by_song.items()
+        if float(r["weight"] or 0) > 0.3 or (r["rating"] is not None and int(r["rating"]) >= 4)
     }
     exp_neg_songs = {
-        str(r["song_id"]) for r in explicit_fb
-        if r["song_id"] and (float(r["weight"] or 0) < -0.3 or (r["rating"] is not None and int(r["rating"]) <= 2))
+        sid for sid, r in latest_explicit_by_song.items()
+        if sid not in exp_pos_songs and (float(r["weight"] or 0) < -0.3 or (r["rating"] is not None and int(r["rating"]) <= 2))
     }
     save_songs = {
         str(r["song_id"]) for r in fb_rows
@@ -181,23 +185,31 @@ def evaluate_offline_history(state, owner, *, now=None):
                 hits = sum(1 for r in top10 if str(r["song_id"]) in exp_pos_songs)
                 p10_vals.append(hits / len(rated_in_batch))
                 rels = [1.0 if str(r["song_id"]) in exp_pos_songs else 0.0 for r in top10]
-                ideal = sorted(rels, reverse=True)
-                idcg = _dcg_at_k(ideal, 10)
+                ideal_hits = min(10, max(hits, len(exp_pos_songs)))
+                idcg = _dcg_at_k([1.0] * ideal_hits, 10)
                 ndcg10_vals.append(_dcg_at_k(rels, 10) / idcg if idcg > 0 else 0.0)
                 if exp_pos_songs:
-                    recall_vals.append(hits / len(exp_pos_songs))
+                    recall_vals.append(min(1.0, hits / len(exp_pos_songs)))
 
-    # Fallback global Precision/NDCG/Recall from explicit rated history if no v5 batches have ratings yet.
+    # Fallback global Precision/NDCG/Recall from deduplicated explicit rated history if no v5 batches have ratings yet.
     if not p10_vals and explicit_fb:
-        recent_rated = [r for r in reversed(explicit_fb) if r["song_id"]][:10]
+        seen_recent = set()
+        recent_rated = []
+        for r in reversed(explicit_fb):
+            sid = str(r["song_id"]) if r["song_id"] else ""
+            if sid and sid not in seen_recent:
+                seen_recent.add(sid)
+                recent_rated.append(r)
+                if len(recent_rated) >= 10:
+                    break
         if recent_rated:
             hits = sum(1 for r in recent_rated if str(r["song_id"]) in exp_pos_songs)
             p10_vals.append(hits / len(recent_rated))
             rels = [1.0 if str(r["song_id"]) in exp_pos_songs else 0.0 for r in recent_rated]
-            idcg = _dcg_at_k(sorted(rels, reverse=True), 10)
+            idcg = _dcg_at_k([1.0] * min(10, len(exp_pos_songs)), 10)
             ndcg10_vals.append(_dcg_at_k(rels, 10) / idcg if idcg > 0 else 0.0)
             if exp_pos_songs:
-                recall_vals.append(hits / len(exp_pos_songs))
+                recall_vals.append(min(1.0, hits / len(exp_pos_songs)))
 
     total_delivered = len(delivered_events) if delivered_events else len(imp_rows)
     unique_delivered_songs = len({str(r["song_id"]) for r in delivered_events}) if delivered_events else len(imp_rows)
@@ -272,9 +284,15 @@ def evaluate_offline_history(state, owner, *, now=None):
     negative_feedback_rate = round(exp_neg_count / len(explicit_fb), 4) if explicit_fb else None
 
     # Implicit behavioral rates (strictly separated from explicit preferences!).
-    played_or_rated = len(complete_songs | skip_songs | save_songs | {str(r["song_id"]) for r in imp_rows if int(r["converted"] or 0) != 0})
-    skip_rate = round(len(skip_songs) / max(1, played_or_rated), 4) if played_or_rated else None
-    save_rate = round(len(save_songs) / max(1, unique_delivered_songs), 4) if unique_delivered_songs else None
+    delivered_song_set = (
+        {str(r["song_id"]) for r in delivered_events} if delivered_events else {str(r["song_id"]) for r in imp_rows}
+    )
+    played_or_audited = len(
+        complete_songs | skip_songs | save_songs | {str(r["song_id"]) for r in imp_rows if int(r["converted"] or 0) == 2}
+    )
+    skip_rate = round(len(skip_songs) / max(1, played_or_audited), 4) if played_or_audited else None
+    delivered_saves = save_songs & delivered_song_set if delivered_song_set else save_songs
+    save_rate = round(min(1.0, len(delivered_saves) / max(1, unique_delivered_songs)), 4) if unique_delivered_songs else None
 
     # Duplicate rate
     duplicate_rate = round(sum(dup_vals) / len(dup_vals), 4) if dup_vals else (0.0 if total_delivered else None)
@@ -369,11 +387,43 @@ def _empty_offline_report():
             "skip_rate": None,
             "save_rate": None,
         },
-        "explicit_summary": {"total_events": 0, "positive_songs": 0, "negative_songs": 0, "hit_rate": None, "negative_rate": None},
-        "implicit_summary": {"total_events": 0, "completed_songs": 0, "skipped_songs": 0, "saved_songs": 0},
-        "coverage_details": {"delivered_events": 0, "candidate_events": 0, "unique_delivered_songs": 0, "unique_style_families": 0, "recorded_batches": 0},
+        "explicit_summary": {
+            "total_events": 0,
+            "positive_songs": 0,
+            "neutral_songs": 0,
+            "negative_songs": 0,
+            "hit_rate": None,
+            "hit_rate_of_all_explicit": None,
+            "negative_rate": None,
+            "definitions": {
+                "hit_rate": "positive_songs / (positive_songs + negative_songs) = 0/0 (excludes neutral 'okay')",
+                "hit_rate_of_all_explicit": "positive_explicit_events / total_explicit_events = 0/0 (includes neutral 'okay')",
+                "negative_rate": "negative_explicit_events / total_explicit_events = 0/0",
+            },
+        },
+        "implicit_summary": {
+            "total_events": 0,
+            "completed_songs": 0,
+            "skipped_songs": 0,
+            "saved_songs": 0,
+            "note": "Implicit completions are tracked separately and never equated to explicit user 'like/love'.",
+        },
+        "repeat_exposure_breakdown": {
+            "unrated_unplayed_repeated": 0,
+            "audited_unrated_repeated": 0,
+            "liked_repeated": 0,
+            "disliked_repeated": 0,
+        },
+        "stage_distribution": {},
+        "coverage_details": {
+            "delivered_events": 0,
+            "candidate_events": 0,
+            "unique_delivered_songs": 0,
+            "unique_style_families": 0,
+            "recorded_batches": 0,
+        },
         "strategy_variant_comparison": {},
-        "evaluated_at": round(time.time(), 3),
+        "evaluated_at": int(round(time.time())),
     }
 
 
@@ -407,7 +457,7 @@ def _compare_strategy_variants(batch_rows, delivered_by_req, fb_rows):
             b_ts = float(b["created_at"])
             for e in evs:
                 for fr in fb_by_song.get(str(e["song_id"]), ()):
-                    if float(fr["created_at"]) >= b_ts - 60.0:
+                    if fr["request_id"] is None and float(fr["created_at"]) >= b_ts - 60.0:
                         linked_fb.append(fr)
                         break
         for fr in linked_fb:

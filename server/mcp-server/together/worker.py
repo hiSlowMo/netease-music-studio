@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import threading
 import time
 import uuid
@@ -69,6 +70,7 @@ class TogetherWorker:
         self.phase = 'starting'
         self.account = None
         self.nim_acc_id = None
+        self._cookie_gen = None
         self.realtime_note = None if sidecar else 'Node transport not installed: room chat unavailable'
         self.last_error = None
         self.error_streak = 0
@@ -123,6 +125,15 @@ class TogetherWorker:
     def tick(self):
         """One poll with error handling; a 488 while in a room means the room is gone."""
         try:
+            core = getattr(self.api, 'core', None)
+            if not getattr(self.api, '_has_dedicated_cookie', False) and core is not None and hasattr(core, '_cookie_state'):
+                cur_gen = core._cookie_state()[2]
+                if self._cookie_gen is not None and cur_gen != self._cookie_gen:
+                    self.account = None
+                    self.nim_acc_id = None
+                    if self.room_id:
+                        self._leave_room('账号凭证已更新，已重置一起听状态。')
+                self._cookie_gen = cur_gen
             if not self.account:
                 self.account = self.api.account_profile()
             self.poll_once()
@@ -196,8 +207,10 @@ class TogetherWorker:
 
     def _enter_room(self, room_id, chat_room_id, peer_id=None):
         with self.lock:
-            if self.room_id and self.room_id != room_id and self.sidecar:
-                self.sidecar.disconnect()
+            disconnect_prev = bool(self.room_id and self.room_id != room_id and self.sidecar)
+        if disconnect_prev:
+            self.sidecar.disconnect()
+        with self.lock:
             self._fail_pending_control('room changed')
             self._reset_room()
             self.room_id, self.chat_room_id = room_id, chat_room_id
@@ -246,19 +259,22 @@ class TogetherWorker:
 
     # ------------------------------------------------------------------ playback
     def progress_ms(self, now=None):
-        p = self.playing
+        with self.lock:
+            p = dict(self.playing) if self.playing else None
+            song = dict(self.song) if self.song else None
         if not p:
             return 0
         elapsed = max(0, (now or time.time()) - p['observed_at']) * 1000 if p['status'] == 'PLAY' else 0
         progress = p['progress'] + elapsed
-        if self.song and self.song['id'] == p['song_id'] and self.song['duration_ms']:
-            progress = min(progress, self.song['duration_ms'])
+        if song and song['id'] == p['song_id'] and song['duration_ms']:
+            progress = min(progress, song['duration_ms'])
         return int(progress)
 
     def apply_playback(self, state, observed_at, origin):
         with self.lock:
             if not self.room_id:
                 return
+            room_id, chat_room_id = self.room_id, self.chat_room_id
             seq, last = state.get('server_seq'), (self.playing or {}).get('server_seq')
             if seq is not None and last is not None and seq < last:
                 return  # older than what we already know
@@ -286,15 +302,19 @@ class TogetherWorker:
             own = origin == 'realtime' and state.get('sender_id') in self._own_ids()
             if changed_song:
                 self.song_change_by_self = own
+            song_snapshot = dict(self.song) if self.song else None
+            has_pending_notice = bool(self.pending_song_notice)
         if changed_song:
             self._load_song(song_id)
         elif (not own and prev_status != 'UNKNOWN' and status != prev_status and self.config.notify_pause
-              and self.song and not self.pending_song_notice):  # a pending song notice already says whether it is paused
-            name = f"《{self.song['name']}》— {self.song['artist']}"
+              and song_snapshot and not has_pending_notice):  # a pending song notice already says whether it is paused
+            name = f"《{song_snapshot['name']}》— {song_snapshot['artist']}"
             if status == 'PAUSE':
-                self._emit('playback', f'（一起听）{name} 暂停了。', '一起听 · 暂停', wake=False)
+                self._emit('playback', f'（一起听）{name} 暂停了。', '一起听 · 暂停',
+                           room_id=room_id, chat_room_id=chat_room_id, wake=False)
             elif status == 'PLAY':
-                self._emit('playback', f'（一起听）继续播放 {name}。', '一起听 · 继续播放', wake=False)
+                self._emit('playback', f'（一起听）继续播放 {name}。', '一起听 · 继续播放',
+                           room_id=room_id, chat_room_id=chat_room_id, wake=False)
 
     def _load_song(self, song_id):
         try:
@@ -323,6 +343,7 @@ class TogetherWorker:
             song = pending[1]
             if (self.song or {}).get('id') != song['id']:
                 return
+            room_id, chat_room_id = self.room_id, self.chat_room_id
             joined, self.joined_pending = self.joined_pending, False
             paused = (self.playing or {}).get('status') == 'PAUSE'
             if self.song_change_by_self and not joined:
@@ -350,14 +371,16 @@ class TogetherWorker:
             text += f"{song['about']}。"
         if wake:
             text += '想聊就聊，不想说话也可以安静陪着听。'
-        self._emit('song', text, line, wake=wake)
+        self._emit('song', text, line, room_id=room_id, chat_room_id=chat_room_id, wake=wake)
 
     # ------------------------------------------------------------------ realtime events
     def on_realtime(self, event):
         kind = event.get('ev')
         if self.config.raw_log:
             try:
-                with open(self.config.raw_log, 'a', encoding='utf-8') as f:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0)
+                fd = os.open(self.config.raw_log, flags, 0o600)
+                with os.fdopen(fd, 'a', encoding='utf-8') as f:
                     f.write(json.dumps({'t': time.time(), **event}, ensure_ascii=False, default=str) + '\n')
             except OSError:
                 pass
@@ -381,13 +404,16 @@ class TogetherWorker:
         return {(self.account or {}).get('id'), self.nim_acc_id} - {None}
 
     def _on_chat(self, chat):
-        if chat['sender_id'] in self._own_ids() or not self.room_id:
-            return
-        key = f"{self.room_id}:{chat['message_id'] or (chat['sender_id'], chat['time_ms'], chat['text'])}"
-        if key in self.handled_chat:
-            return
-        self.handled_chat.append(key)
-        self._emit('chat', chat['text'], None, key=key, sender=chat['sender_nick'])
+        with self.lock:
+            if chat['sender_id'] in self._own_ids() or not self.room_id:
+                return
+            room_id, chat_room_id = self.room_id, self.chat_room_id
+            key = f"{room_id}:{chat['message_id'] or (chat['sender_id'], chat['time_ms'], chat['text'])}"
+            if key in self.handled_chat:
+                return
+            self.handled_chat.append(key)
+        self._emit('chat', chat['text'], None, room_id=room_id, chat_room_id=chat_room_id,
+                   key=key, sender=chat['sender_nick'])
 
     # ------------------------------------------------------------------ events out
     def _emit(self, kind, text, line, room_id=None, chat_room_id=None, key=None, sender=None, wake=True):
@@ -454,7 +480,10 @@ class TogetherWorker:
         if action in ('next', 'goto'):
             if action == 'goto' and (song_id in (None, '') or isinstance(song_id, bool)):
                 return {'ok': False, 'error': 'song_id required for goto'}
-            state = self.api.sync_state(room_id)
+            try:
+                state = self.api.sync_state(room_id)
+            except NeteaseApiError as e:
+                return {'ok': False, 'error': str(e)}
             queue = state['display']
             if action == 'next':
                 if current not in queue:
@@ -527,7 +556,10 @@ class TogetherWorker:
             room_id, current, uid = self.room_id, self.playing['song_id'], self.account['id']
         if song_id == current:
             return {'ok': False, 'error': 'that song is already playing'}
-        state = self.api.sync_state(room_id)
+        try:
+            state = self.api.sync_state(room_id)
+        except NeteaseApiError as e:
+            return {'ok': False, 'error': str(e)}
         if current not in state['display']:
             return {'ok': False, 'error': 'current song is not in the room queue'}
         display = [i for i in state['display'] if i != song_id]
@@ -543,7 +575,10 @@ class TogetherWorker:
             return {'ok': False, 'error': str(e)}
 
         def landed():
-            q = self.api.sync_state(room_id)['display']
+            try:
+                q = self.api.sync_state(room_id)['display']
+            except NeteaseApiError:
+                return False
             return current in q and q[(q.index(current) + 1) % len(q)] == song_id
         return {'ok': True, 'confirmed': wait_until(landed, self.config.control_timeout_s, 0.5),
                 'song_id': song_id, 'after': current}

@@ -9,16 +9,36 @@ import time
 class Store:
     def __init__(self, path):
         if path != ':memory:':
-            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            parent = os.path.dirname(os.path.abspath(path))
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0)
+            try:
+                fd = os.open(path, flags, 0o600)
+                os.close(fd)
+            except FileExistsError:
+                if not os.path.islink(path):
+                    try:
+                        os.chmod(path, 0o600)
+                    except OSError:
+                        pass
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.Lock()
         with self.lock, self.conn:
+            if path != ':memory:':
+                self.conn.execute("PRAGMA journal_mode = WAL")
+                self.conn.execute("PRAGMA synchronous = NORMAL")
+            self.conn.execute("PRAGMA busy_timeout = 10000")
             self.conn.executescript("""
                 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
                 -- events waiting to reach the companion relay (relay_id NULL = not yet accepted)
                 CREATE TABLE IF NOT EXISTS inbox (key TEXT PRIMARY KEY, payload TEXT NOT NULL,
                     relay_id INTEGER, created REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS inbox_relay_id ON inbox(relay_id);
                 -- replies to say in the room; sent_parts lets a restart resume mid-reply
                 CREATE TABLE IF NOT EXISTS outbox (message_id INTEGER PRIMARY KEY, text TEXT NOT NULL,
                     room_id TEXT NOT NULL, state TEXT NOT NULL, sent_parts INTEGER NOT NULL DEFAULT 0,
@@ -52,6 +72,10 @@ class Store:
     def mark_forwarded(self, key, relay_id):
         with self.lock, self.conn:
             self.conn.execute('UPDATE inbox SET relay_id=? WHERE key=?', (int(relay_id), key))
+
+    def drop_event(self, key):
+        with self.lock, self.conn:
+            self.conn.execute('DELETE FROM inbox WHERE key=? AND relay_id IS NULL', (key,))
 
     def drop_stale_events(self, older_than_s):
         """Events that never reached the relay in time are no longer worth saying."""

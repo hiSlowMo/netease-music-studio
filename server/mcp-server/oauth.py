@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import heapq
 import hmac
 import html
 import ipaddress
@@ -241,10 +242,13 @@ class OAuthProvider:
         self._code_ttl = code_ttl
         self._stream = StreamTokenSigner(secret)
         self._used_codes: dict[str, int] = {}
+        self._used_codes_heap: list[tuple[int, str]] = []
+        self._refresh_hits: dict[str, list[int]] = {}
         self._failed_logins: dict[str, list[int]] = {}
         self._global_failures: list[int] = []
         self._next_login_attempt = 0
         self._lock = threading.Lock()
+        self._code_lock = threading.Lock()
 
     # -- token encoding -------------------------------------------------
     def _sign(self, claims: dict) -> str:
@@ -405,16 +409,47 @@ class OAuthProvider:
             "jti": secrets.token_urlsafe(16),
         })
 
+    _MAX_USED_CODES = 50_000
+    _MAX_FAILED_IPS = 4_096
+    _REFRESH_WINDOW = 5 * 60
+    _MAX_REFRESH_PER_WINDOW = 60
+
     def _mark_code_used(self, jti: str, exp: int) -> bool:
         now = int(self._now())
-        with self._lock:
-            for key, expiry in list(self._used_codes.items()):
-                if expiry <= now:
+        with self._code_lock:
+            while self._used_codes_heap and self._used_codes_heap[0][0] <= now:
+                expiry, key = heapq.heappop(self._used_codes_heap)
+                if self._used_codes.get(key) == expiry:
                     self._used_codes.pop(key, None)
             if jti in self._used_codes:
                 return False
+            while len(self._used_codes) >= self._MAX_USED_CODES and self._used_codes_heap:
+                expiry, key = heapq.heappop(self._used_codes_heap)
+                if self._used_codes.get(key) == expiry:
+                    self._used_codes.pop(key, None)
             self._used_codes[jti] = exp
+            heapq.heappush(self._used_codes_heap, (exp, jti))
         return True
+
+    def _check_refresh_rate(self, client_id: str) -> None:
+        now = int(self._now())
+        cutoff = now - self._REFRESH_WINDOW
+        with self._code_lock:
+            hits = [ts for ts in self._refresh_hits.get(client_id, ()) if ts > cutoff]
+            if len(hits) >= self._MAX_REFRESH_PER_WINDOW:
+                self._refresh_hits[client_id] = hits
+                raise OAuthError("temporarily_unavailable", "too many token refresh requests", 429)
+            hits.append(now)
+            self._refresh_hits[client_id] = hits
+            if len(self._refresh_hits) > 1024:
+                for k, stamps in list(self._refresh_hits.items()):
+                    recent = [ts for ts in stamps if ts > cutoff]
+                    if recent:
+                        self._refresh_hits[k] = recent
+                    else:
+                        self._refresh_hits.pop(k, None)
+                if len(self._refresh_hits) > 1024:
+                    self._refresh_hits.pop(next(iter(self._refresh_hits)))
 
     _LOGIN_WINDOW = 15 * 60
 
@@ -437,6 +472,8 @@ class OAuthProvider:
             if hmac.compare_digest(str(password).encode(), self.password.encode()):
                 self._failed_logins.pop(address, None)
                 return
+            if address not in self._failed_logins and len(self._failed_logins) >= self._MAX_FAILED_IPS:
+                self._failed_logins.pop(next(iter(self._failed_logins)))
             self._failed_logins.setdefault(address, []).append(now)
             self._global_failures.append(now)
             raise OAuthError("access_denied", "密码错误", 200, show_form=True)
@@ -515,6 +552,7 @@ class OAuthProvider:
             if READ_SCOPE not in granted:
                 raise OAuthError("invalid_grant", "refresh_token scope is no longer permitted")
             jti = str(claims.get("jti", ""))
+            self._check_refresh_rate(client_id)
             if not jti or not self._mark_code_used(f"refresh:{jti}", int(claims["exp"])):
                 raise OAuthError("invalid_grant", "refresh_token has already been used")
             scope = " ".join(item for item in self.scopes if item in granted)
@@ -579,12 +617,13 @@ class OAuthProvider:
         )
         error_html = f'<p class="error" role="alert">{html.escape(error)}</p>' if error else ""
         access_text = (
-            "允许读取你的网易云音乐歌单、听歌记录、红心歌曲、私人雷达和每日推荐，并获取歌曲播放地址。"
+            "允许读取你的网易云音乐歌单、听歌记录、红心歌曲、私信列表、私人雷达和每日推荐，并获取歌曲播放地址。"
         )
         if write_requested:
             access_text += (
-                " 同时允许创建歌单、增删歌曲、调整顺序、修改简介、红心或取消红心，以及发送私信。"
-                " 每次写入都会直接作用于你的网易云账号。"
+                " 同时允许创建/删除歌单、公开或隐藏歌单、上传封面、增删排序歌曲、红心或取消红心、"
+                "记录推荐反馈、关注/取关用户与歌手、发表评论、发送私信、控制主机/Mac 播放及管理周期任务。"
+                " 每次写入都会直接作用于你的网易云账号或本地服务。"
             )
         write_confirmation = (
             '<label class="warning"><input type="checkbox" name="confirm_write" value="yes" required> '

@@ -116,7 +116,7 @@ ChatGPT 的自定义 Connector 需要一个公网 HTTPS 地址，并通过 OAuth
 https://music.example.com
 ```
 
-OAuth 的 `MCP_PUBLIC_URL` 必须是**纯 origin**，不能带 userinfo、路径、查询参数或 fragment。反向代理需要把 `/mcp`、`/authorize`、`/token`、`/register`、`/.well-known/*`、`/stream/*`、`/player` 都转发到同一个后端。如果反向代理会设置 `X-Forwarded-For`，同时配置 `MCP_TRUST_PROXY=true`，让授权限流按真实客户端 IP 计数。
+OAuth 的 `MCP_PUBLIC_URL` 必须是**纯 origin**，不能带 userinfo、路径、查询参数或 fragment。反向代理需要把 `/mcp`、`/authorize`、`/token`、`/register`、`/.well-known/*`、`/stream/*`、`/player`、`/login` 都转发到同一个后端。如果反向代理会设置 `X-Forwarded-For` / `X-Forwarded-Proto`，同时配置 `MCP_TRUST_PROXY=true`，让授权限流按真实客户端 IP 计数并正确标记 `Secure` Cookie。
 
 ### 2. 配置 OAuth
 
@@ -296,31 +296,44 @@ python3 -m unittest discover -s tests -v
 
 ```text
 server/mcp-server/
-├── server.py          # MCP 传输、工具、播放代理、HTTP 路由
-├── playback.py        # mpv 控制、队列与播放进度采样
-├── native_playback.py # macOS 官方网易云接力
-├── playback_bridge.py # 云端 MCP 到配对 Mac 的播放桥
-├── playback_widget.py # iPhone 播放卡片资源
-├── playlist_cover.py  # 封面读取和网易云上传
-├── music_metadata.py  # 音乐百科与偏好画像
-├── listening.py       # 日历周期和听歌统计
-├── music_automation.py
-├── music_state.py
-├── oauth.py           # OAuth 2.1 / PKCE / 签名令牌
-├── qrlogin.py         # 纯 Python 二维码编码、网易云扫码登录、Cookie 续期与 /login 页面
-├── together/          # 可选：一起听扩展
-└── sketch/            # 可选：歌曲速写扩展
+├── server.py           # MCP 传输、工具、播放代理、HTTP 路由
+├── recommender.py      # 多通道召回、MMR 重排、Bandit 与决策证据编排
+├── music_evidence.py   # 统一歌曲实体、8 态听歌证据、溯源特征、关系与会话分析
+├── music_eval.py       # 11 项离线指标、策略对照与四臂实验评估
+├── music_state.py      # SQLite (WAL) 曝光/反馈台账、Bandit 与多账号状态存储
+├── music_metadata.py   # 音乐百科与偏好画像缓存
+├── music_automation.py # 周期工作流调度器
+├── listening.py        # 日历周期和听歌统计
+├── playback.py         # mpv 控制、队列与播放进度采样
+├── native_playback.py  # macOS 官方网易云接力
+├── playback_bridge.py  # 云端 MCP 到配对 Mac 的播放桥
+├── playback_widget.py  # iPhone 播放卡片资源
+├── playlist_cover.py   # 封面读取和网易云上传
+├── oauth.py            # OAuth 2.1 / PKCE / 签名令牌
+├── qrlogin.py          # 纯 Python 二维码编码、网易云扫码登录、Cookie 续期与 /login 页面
+├── together/           # 可选：一起听扩展
+└── sketch/             # 可选：歌曲速写扩展
 tests/
+├── test_audit_fixes.py
 ├── test_core.py
-├── test_music_agent.py
+├── test_decision_infra.py
 ├── test_host_playback.py
+├── test_multi_user_isolation.py
+├── test_music_agent.py
 ├── test_music_automation.py
-├── test_transport.py
+├── test_native_playback.py
 ├── test_oauth.py
 ├── test_oauth_transport.py
 ├── test_permissions.py
+├── test_playback_bridge.py
+├── test_playback_widget.py
 ├── test_qrlogin.py
-└── test_stream.py
+├── test_recommender.py
+├── test_sketch.py
+├── test_stream.py
+├── test_together.py
+├── test_transport.py
+└── playback_widget.test.cjs
 ```
 
 ---

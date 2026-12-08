@@ -12,7 +12,7 @@ from Rainlxyl/netease-music-mcp-safe (MIT). See NOTICE.md.
 License: MIT
 """
 import argparse, http.server, ipaddress, json, os, re, ssl, sys, urllib.request, urllib.parse, urllib.error, threading, uuid, time, logging
-import base64, hashlib, hmac, math, queue, secrets, sqlite3, string, socketserver
+import base64, hashlib, hmac, math, queue, secrets, socket, sqlite3, string, socketserver
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -75,7 +75,7 @@ from recommender import (
 )
 from together.lyrics import lines_at, timed_lines
 
-VERSION = "5.0.2"
+VERSION = "5.0.3"
 
 # --- .env loading ---
 _DOTENV_PATH = None
@@ -228,7 +228,7 @@ STREAM_SIGNER = StreamTokenSigner(
     _derive_key(SIGNING_SECRET, "netease-music-studio/stream/signing/v1")
 )
 WEB_LOGIN = WebLoginManager(
-    signing_key=_derive_key(SIGNING_SECRET, "netease-music-studio/admin-login/signing/v1"),
+    signing_key=secrets.token_bytes(32),
     oauth_provider=OAUTH,
     static_token=AUTH_TOKEN,
     secure_cookie=PUBLIC_URL.startswith("https://"),
@@ -472,6 +472,33 @@ def _trusted_netease_url(url):
 
 ALLOW_PRIVATE_MEDIA = os.environ.get("MCP_ALLOW_PRIVATE_MEDIA", "false").lower() in ("1", "true", "yes", "on")
 
+_INTERNAL_HOST_SUFFIXES = (
+    ".localhost", ".local", ".internal", ".home.arpa", ".localdomain", ".lan", ".corp",
+)
+_SAFE_AUDIO_CONTENT_TYPES = frozenset({
+    "audio/mpeg", "audio/mp3", "audio/mp4", "audio/aac", "audio/flac",
+    "audio/x-flac", "audio/ogg", "audio/wav", "audio/x-wav", "audio/webm",
+    "audio/opus", "audio/x-m4a", "application/ogg", "application/octet-stream",
+})
+
+
+def _safe_media_content_type(raw):
+    if not isinstance(raw, str):
+        return "audio/mpeg"
+    clean = raw.split(";", 1)[0].strip().lower()
+    if clean in _SAFE_AUDIO_CONTENT_TYPES:
+        return clean
+    return "audio/mpeg"
+
+
+def _safe_header_value(value, max_len=256):
+    if not isinstance(value, str):
+        return None
+    if not value or len(value) > max_len or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value):
+        return None
+    return value.strip()
+
+
 def _valid_media_url(url):
     """True only for plain HTTP/HTTPS media URLs with a public hostname and no userinfo."""
     if (not isinstance(url, str) or not url or not url.isascii()
@@ -491,16 +518,48 @@ def _valid_media_url(url):
         host = parsed.hostname.lower().rstrip('.')
         if not host or '%' in host or '\\' in host:
             return False
-        if host in ('localhost', 'localhost.localdomain') or host.endswith('.localhost'):
+        if host in ('localhost', 'localhost.localdomain') or host.endswith(_INTERNAL_HOST_SUFFIXES):
             return False
         try:
             address = ipaddress.ip_address(host)
         except ValueError:
-            pass
+            # Reject BSD alternate IPv4 literals (127.1, 2130706433, 0x7f000001, 0177.0.0.1).
+            try:
+                packed = socket.inet_aton(host)
+            except OSError:
+                if ':' not in host and '.' not in host:
+                    return False
+            else:
+                if not ipaddress.IPv4Address(packed).is_global:
+                    return False
         else:
             if not address.is_global:
                 return False
     return True
+
+
+def _check_media_host_dns(url):
+    """Verify at connect/redirect time that all resolved IPs for a media host are globally routable."""
+    if ALLOW_PRIVATE_MEDIA:
+        return
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise urllib.error.URLError(f"Could not resolve media host: {type(exc).__name__}") from None
+    if not infos:
+        raise urllib.error.URLError("Could not resolve media host")
+    for _, _, _, _, sockaddr in infos:
+        ip_str = sockaddr[0].split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(ip_str)
+        except ValueError:
+            raise urllib.error.URLError("Refused non-IP media target") from None
+        if not addr.is_global:
+            raise urllib.error.URLError("Refused private or non-global media address")
+
 
 class _NetEaseRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Never forward NetEase account cookies across redirects to untrusted origins."""
@@ -510,10 +569,11 @@ class _NetEaseRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 class _MediaRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Only allow HTTP/HTTPS redirects for the media proxy (never file:// or ftp://)."""
+    """Only allow HTTP/HTTPS redirects for the media proxy (never file://, ftp://, or private hosts)."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _valid_media_url(newurl):
             raise urllib.error.URLError("Refused redirect to unsupported media URL")
+        _check_media_host_dns(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 def _build_strict_opener(*handlers):
@@ -542,6 +602,7 @@ def _media_urlopen(req, timeout=20):
     url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
     if not _valid_media_url(url):
         raise urllib.error.URLError("Unsupported media URL")
+    _check_media_host_dns(url)
     opener = _build_strict_opener(
         urllib.request.ProxyHandler(),
         urllib.request.HTTPHandler(),
@@ -2617,35 +2678,6 @@ def _category_songs(genre):
             output.extend((song, playlist.get("name"), pid) for song in tracks[:20])
     return output if observed else None
 
-def _related_album_songs(seed):
-    """Use a less-collected album among a related artist's sampled releases."""
-    artists = _artist_relation_artists(seed.get("ar") or seed.get("artists"))
-    anchor = next((_positive_int(artist["id"]) for artist in artists
-                   if _positive_int(artist.get("id")) is not None), None)
-    if anchor is None:
-        return []
-    related = get_artist_similar({"artist_id": anchor}).get("similar", [])
-    artist = next((row for row in related if _positive_int(row.get("id")) not in (None, anchor)), None)
-    if artist is None:
-        return []
-    albums = get_artist_albums({"artist_id": artist["id"], "limit": 5}).get("albums", [])
-    eligible = [album for album in albums[1:] if _positive_int(album.get("id")) is not None]
-    if not eligible:
-        return []
-    collection_counts = []
-    for album in eligible[:3]:
-        album_id = _positive_int(album["id"])
-        popularity = netease_request(f'/api/album/detail/dynamic?id={album_id}', method="GET")
-        count = _object(popularity).get("subCount")
-        if _object(popularity).get("code") == 200 and type(count) is int and count >= 0:
-            collection_counts.append((count, album))
-    album = min(collection_counts, key=lambda item: item[0])[1] if collection_counts else eligible[-1]
-    songs = _album_tracks(_get_album_response(_positive_int(album["id"]), require_songs=True)) or []
-    reason = f"来自相似歌手 {artist['name']} 的专辑《{album['name']}》。"
-    if len(collection_counts) > 1:
-        reason += "这张专辑在本次取样中收藏数最低。"
-    return [(song, reason) for song in songs[:6]]
-
 def recommend_music(params, *, similar_only=False, exclude_ids=(), allow_feedback_write=True):
     """Build an explainable, self-evolving recommendation list with LLM co-reasoning support."""
     return _recommend_music_impl(
@@ -3027,7 +3059,7 @@ def _organize_likes(options):
         result["style_lookup_limit"] = 12
     return result
 
-def _run_music_workflow(workflow, options, *, exclude_ids=()):
+def _run_music_workflow(workflow, options, *, exclude_ids=(), allow_feedback_write=True):
     if workflow == "listening_report":
         return get_listening_report(options)
     if workflow == "organize_likes":
@@ -3040,16 +3072,19 @@ def _run_music_workflow(workflow, options, *, exclude_ids=()):
             return error or {"error": "No song matched seed_query."}
         options["seed_song_id"] = _positive_int(songs[0]["id"])
     similar_only = bool(options.get("seed_song_id") and options.get("mode", "balanced") != "explore")
-    return recommend_music(options, similar_only=similar_only, exclude_ids=exclude_ids)
+    kwargs = {"similar_only": similar_only, "exclude_ids": exclude_ids}
+    if not allow_feedback_write:
+        kwargs["allow_feedback_write"] = False
+    return recommend_music(options, **kwargs)
 
-def run_music_workflow(params):
+def run_music_workflow(params, *, allow_feedback_write=True):
     """Run a discovery, liked-song organization, or listening-report workflow."""
     workflow, options = params.get("workflow"), params.get("options", {})
     error = _workflow_options(workflow, options)
     if error:
         return error
     with _pinned_netease_cookie() as generation:
-        result = _run_music_workflow(workflow, options)
+        result = _run_music_workflow(workflow, options, allow_feedback_write=allow_feedback_write)
     if generation is not None and _cookie_state()[2] != generation:
         return {"error": "NetEase credentials changed during the workflow. Try again."}
     return result
@@ -3124,8 +3159,13 @@ def _verified_account_identity():
     return uid, generation
 
 def _verified_playback_uid():
-    if _account_cache_generation() is None:
-        return _positive_int(get_uid())
+    override = getattr(_COOKIE_OVERRIDE, 'value', None)
+    if override is not None:
+        cookie, _, _ = _cookie_state()
+        if override != cookie:
+            if not _parse_cookie(override).get("MUSIC_U"):
+                return None
+            return _positive_int(_lookup_uid())
     identity = _verified_account_identity()
     return identity[0] if identity else None
 
@@ -3590,12 +3630,13 @@ def set_playback_mode(params):
     return _targeted_player_action(params, "set_mode", repeat, shuffle)
 
 # --- Tool Registry ---
-def _tool_spec(name, description, properties=None, required=(), *, read_only=False):
+def _tool_spec(name, description, properties=None, required=(), *, read_only=False, destructive=False):
     schema = {"type": "object", "properties": properties or {}}
     if required:
         schema["required"] = list(required)
+    annotations = {"readOnlyHint": read_only, "destructiveHint": destructive}
     return {"name": name, "description": description, "inputSchema": schema,
-            "annotations": {"readOnlyHint": read_only}}
+            "annotations": annotations}
 
 _PLAYER_QUALITY = {"type": "string", "enum": list(AUDIO_LEVELS), "default": "standard"}
 _PLAYER_IDS = {"type": "array", "items": {"type": "integer", "minimum": 1}, "maxItems": 100}
@@ -3681,12 +3722,19 @@ _FEEDBACK_ITEM_PROPS = {
                      "description": "Audit origin (user_explicit, user_skip, user_complete, user_repeat, user_save, agent_judgment, system_cleanup, playlist_rotation)."},
 }
 
+_RO_ANNOT = {"readOnlyHint": True, "destructiveHint": False}
+_WR_ANNOT = {"readOnlyHint": False, "destructiveHint": False}
+_DEST_ANNOT = {"readOnlyHint": False, "destructiveHint": True}
+
 TOOLS = [
     {"name": "search_song", "description": "Search songs by keyword. Returns a list of matching songs with IDs.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Search keyword"}, "limit": {"type": "integer", "description": "Max results (1-10, default 5)"}}, "required": ["query"]}},
     {"name": "search_artist", "description": "Search artists by keyword. Returns artist IDs for album and details exploration.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Artist name or keyword"}, "limit": {"type": "integer", "description": "Max results (1-20, default 5)"}}, "required": ["query"]}},
     {"name": "play_music", "description": "Search and play a song. Returns the top match with playback link.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Song name or artist"}}, "required": ["query"]}},
     _tool_spec("play_song", "Provide one song ID or search query. By default (when target is omitted), plays in "
                "the official NetEase Music app on the local or paired Mac, and automatically falls back to mpv "
@@ -3748,30 +3796,43 @@ TOOLS = [
         "shuffle": {"type": "boolean"}, "repeat": {"type": "string", "enum": ["off", "song", "queue"]},
     }),
     {"name": "get_play_history", "description": "Get play history rankings (weekly or all-time).",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"all_time": {"type": "boolean", "description": "true=all time, false=this week"}, "limit": {"type": "integer", "description": "Number of records (default 30)"}}}},
     {"name": "get_recent_plays", "description": "Get actual recent play events with timestamps.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Number of events (1-300, default 100)"}}}},
     {"name": "daily_recommend", "description": "Get today's personalized song recommendations.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "list_my_playlists", "description": "List all playlists of the logged-in user.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "get_playlist_songs", "description": "Get the songs in a playlist, in order (big playlists included).",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "limit": {"type": "integer", "description": "Max songs (default 1000, max 5000)"}}, "required": ["playlist_id"]}},
     {"name": "get_private_radar", "description": "Get the songs in your Private Radar (private personalised playlist).",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Max songs (default 100, max 5000)"}, "playlist_id": {"type": "integer", "description": "Override the radar playlist ID (optional)"}}}},
     {"name": "create_playlist", "description": "Create a new playlist.",
+     "annotations": _WR_ANNOT,
      "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "description": "Playlist name"}, "description": {"type": "string", "description": "Playlist description"}, "privacy": {"type": "integer", "description": "0=public, 10=private"}}, "required": ["name"]}},
     {"name": "add_to_playlist", "description": "Add songs to a playlist.",
+     "annotations": _WR_ANNOT,
      "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "song_ids": {"type": "string", "description": "Comma-separated song IDs"}}, "required": ["playlist_id", "song_ids"]}},
     {"name": "remove_from_playlist", "description": "Remove songs from a playlist.",
+     "annotations": _DEST_ANNOT,
      "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "song_ids": {"type": "string", "description": "Comma-separated song IDs"}}, "required": ["playlist_id", "song_ids"]}},
     {"name": "like_song", "description": "Like or unlike a song.",
+     "annotations": _WR_ANNOT,
      "inputSchema": {"type": "object", "properties": {"song_id": {"type": "integer", "description": "Song ID"}, "like": {"type": "boolean", "description": "true=like, false=unlike"}}, "required": ["song_id"]}},
     {"name": "update_playlist_description", "description": "Update a playlist's description.",
+     "annotations": _WR_ANNOT,
      "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "description": {"type": "string", "description": "New description"}}, "required": ["playlist_id", "description"]}},
     {"name": "reorder_playlist_tracks", "description": "Reorder all tracks in a playlist. Provide complete list of song IDs in desired order.",
+     "annotations": _WR_ANNOT,
      "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "song_ids": {"type": "string", "description": "All song IDs in desired order, comma-separated"}}, "required": ["playlist_id", "song_ids"]}},
     {"name": "rename_playlist", "description": "Rename a playlist owned by the logged-in account.",
+     "annotations": _WR_ANNOT,
      "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "name": {"type": "string", "description": "New playlist name (max 100 characters)"}}, "required": ["playlist_id", "name"]}},
     _tool_spec("update_playlist_cover", "Set an owned playlist's cover from base64 JPEG/PNG or a NetEase cover URL. "
                "Provide one image source (maximum 700 KiB).", {
@@ -3782,7 +3843,7 @@ TOOLS = [
     {"name": "delete_playlist",
      "description": "Permanently delete a playlist you own. First preview with confirm omitted or false. "
                     "Show the playlist name and ID to the account owner and use confirm=true only after they confirm deletion.",
-     "annotations": {"destructiveHint": True},
+     "annotations": _DEST_ANNOT,
      "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"},
                      "confirm": {"type": "boolean", "default": False, "description": "True confirms permanent deletion"}},
                      "required": ["playlist_id"]}},
@@ -3794,14 +3855,19 @@ TOOLS = [
                    "public": {"type": "boolean", "description": "Alternative to privacy: true=public, false=private"},
                }, ("playlist_id",)),
     {"name": "dedupe_playlist", "description": "Remove repeated song IDs from a playlist, keeping the first occurrence.",
+     "annotations": _DEST_ANNOT,
      "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}}, "required": ["playlist_id"]}},
     {"name": "move_playlist_tracks", "description": "Move songs before/after an anchor song, or append them to the end. Omit both anchors to append.",
+     "annotations": _WR_ANNOT,
      "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "song_ids": {"type": "string", "description": "Comma-separated song IDs to move"}, "before_song_id": {"type": "integer", "description": "Insert before this song ID"}, "after_song_id": {"type": "integer", "description": "Insert after this song ID"}}, "required": ["playlist_id", "song_ids"]}},
     {"name": "sort_playlist_tracks", "description": "Sort a playlist by title, artist, album or release year using track metadata.",
+     "annotations": _WR_ANNOT,
      "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "by": {"type": "string", "description": "title, artist, album or year (default artist)"}, "descending": {"type": "boolean", "description": "true for descending order"}}, "required": ["playlist_id"]}},
     {"name": "merge_playlists", "description": "Append songs from one or more playlists into a target playlist, skipping duplicates.",
+     "annotations": _WR_ANNOT,
      "inputSchema": {"type": "object", "properties": {"target_playlist_id": {"type": "integer", "description": "Destination playlist ID"}, "source_playlist_ids": {"type": "string", "description": "Comma-separated source playlist IDs (max 20)"}}, "required": ["target_playlist_id", "source_playlist_ids"]}},
     {"name": "get_song_lyrics", "description": "Get lyrics (and translation if available) for a song.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"song_id": {"type": "integer", "description": "Song ID"}}, "required": ["song_id"]}},
     _tool_spec("get_timed_lyrics", "Read lyric timestamps and aligned translations for a song. "
                "Returns word timings when NetEase publishes them.", {
@@ -3827,22 +3893,31 @@ TOOLS = [
                    "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 10},
                }, ("theme",), read_only=True),
     {"name": "get_song_url", "description": "Get a playable CDN URL and a signed stream/player URL for a song. Levels: standard, higher, exhigh, lossless, hires.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"song_id": {"type": "integer", "description": "Song ID"}, "level": {"type": "string", "description": "Audio quality (default standard)"}, "title": {"type": "string", "description": "Optional title for the player page"}, "artist": {"type": "string", "description": "Optional artist for the player page"}}, "required": ["song_id"]}},
     {"name": "get_song_details", "description": "Get song and album IDs, official cover URLs, duration and release year. Max 50 songs per call.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"song_ids": {"type": "string", "description": "Comma-separated song IDs (max 50)"}}, "required": ["song_ids"]}},
     {"name": "get_artist_hot_songs", "description": "Get an artist's top 20 hot songs.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"artist_id": {"type": "integer", "description": "Artist ID"}}, "required": ["artist_id"]}},
     {"name": "get_artist_details", "description": "Get an artist profile, aliases, counts and description.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"artist_id": {"type": "integer", "description": "Artist ID"}}, "required": ["artist_id"]}},
     {"name": "get_artist_albums", "description": "List an artist's albums with paging.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"artist_id": {"type": "integer", "description": "Artist ID"}, "offset": {"type": "integer", "description": "Start offset (default 0)"}, "limit": {"type": "integer", "description": "Max albums (1-100, default 30)"}}, "required": ["artist_id"]}},
     {"name": "get_album_details", "description": "Get album metadata, release date, description and cover.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"album_id": {"type": "integer", "description": "Album ID"}}, "required": ["album_id"]}},
     {"name": "get_album_songs", "description": "List songs on an album with duration and release year.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"album_id": {"type": "integer", "description": "Album ID"}, "limit": {"type": "integer", "description": "Max songs (1-500, default 100)"}}, "required": ["album_id"]}},
     {"name": "get_artist_similar", "description": "Find artists similar to a given artist.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"artist_id": {"type": "integer", "description": "Artist ID"}}, "required": ["artist_id"]}},
     {"name": "get_personal_fm", "description": "Get personal FM recommendations (algorithmically curated).",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {}}},
     _tool_spec("recommend_music", "LLM-oriented music recommendation decision infrastructure (v4.0). Combines "
                "7 recall channels with structured candidate_evidence (unified song identity, per-channel retrieval_evidence "
@@ -4027,10 +4102,13 @@ TOOLS = [
                                          "description": "Record saved tracks as delivered user exposures (default true)."},
                }, ("song_ids",)),
     {"name": "get_liked_songs", "description": "Get liked (red-heart) songs; by default includes track details. Use offset/limit to page.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"offset": {"type": "integer", "description": "Start offset (default 0)"}, "limit": {"type": "integer", "description": "Max songs (1-500, default 100)"}, "details": {"type": "boolean", "description": "Include title/artist/album (default true)"}}}},
     {"name": "account_status", "description": "Check whether the NetEase cookie is still logged in, and as which account.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "get_listening_profile", "description": "Summarise listening taste: top artists, albums and songs this week and of all time.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"top": {"type": "integer", "description": "How many of each to list (1-30, default 10)"}}}},
     _tool_spec("get_listening_report", "Compare monthly or yearly listening, artist preference changes, repeats, "
                "known styles and daytime patterns. Separates NetEase's recent snapshot from measured host playback.", {
@@ -4040,12 +4118,16 @@ TOOLS = [
                    "top": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
                }, read_only=True),
     {"name": "get_song_comments", "description": "Read a song's hot comments (or the latest ones).",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"song_id": {"type": "integer", "description": "Song ID"}, "hot": {"type": "boolean", "description": "true=hot comments (default), false=latest"}, "limit": {"type": "integer", "description": "Number of comments (1-50, default 10)"}}, "required": ["song_id"]}},
     {"name": "get_similar_songs", "description": "Find songs similar to a given song.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"song_id": {"type": "integer", "description": "Song ID"}}, "required": ["song_id"]}},
     {"name": "get_private_messages", "description": "List recent private-message conversations, or read the messages with one user.",
+     "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"user_id": {"type": "integer", "description": "Other user's ID; omit to list conversations"}, "limit": {"type": "integer", "description": "Max items (1-100, default 20)"}}}},
     {"name": "send_private_message", "description": "Send a text private message to a NetEase user. Only send when the account owner asked for it.",
+     "annotations": _WR_ANNOT,
      "inputSchema": {"type": "object", "properties": {"user_id": {"type": "integer", "description": "Recipient user ID"}, "text": {"type": "string", "description": "Message text (max 500 characters)"}}, "required": ["user_id", "text"]}},
     _tool_spec("search_users", "Search public NetEase user profiles by nickname.", _PAGE_SEARCH, ("query",), read_only=True),
     _tool_spec("search_playlists", "Search public NetEase playlists by keyword.", _PAGE_SEARCH, ("query",), read_only=True),
@@ -4070,7 +4152,7 @@ TOOLS = [
                "Only publish the specified text and target when the account owner explicitly asks.",
                _SOCIAL_ITEM, ("resource_type", "resource_id", "text")),
     _tool_spec("run_music_workflow", "Discover unheard music by genre or seed, group liked songs, "
-               "or generate a monthly/yearly listening report.", _WORKFLOW_SCHEMA, ("workflow",), read_only=True),
+               "or generate a monthly/yearly listening report.", _WORKFLOW_SCHEMA, ("workflow",), read_only=False),
     _tool_spec("build_music_playlist", "Run a discovery or organize_likes workflow and save its output. "
                "Provide an existing owned playlist ID or a name to create a private playlist.", {
                    **_WORKFLOW_SCHEMA,
@@ -4093,7 +4175,7 @@ TOOLS = [
                "Remove deletes its saved result along with the schedule.", {
                    "schedule_id": _SCHEDULE_ID_SCHEMA,
                    "action": {"type": "string", "enum": ["pause", "resume", "run", "remove"]},
-               }, ("schedule_id", "action")),
+               }, ("schedule_id", "action"), destructive=True),
 ]
 
 TOOL_DISPATCH = {
@@ -4249,7 +4331,7 @@ def call_tool(name, arguments, auth=None):
                 _record_implicit_action(_CORE_REF, "audition", [played])
         return bridged
     try:
-        if name == "recommend_music":
+        if name in ("recommend_music", "run_music_workflow"):
             can_write_fb = tool_permission_error("record_recommendation_feedback", auth) is None
             tool_result = handler(arguments, allow_feedback_write=can_write_fb)
         else:
@@ -4366,10 +4448,17 @@ def handle_rpc(message, auth=None):
         return _rpc_error(req_id, -32601, f"Method not found: {method}")
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
+MAX_BATCH_SIZE = 32
+MAX_SSE_SESSIONS = 32
+MAX_SSE_QUEUE = 64
+
 def handle_payload(payload, auth=None):
     """A single message or a batch. Returns (response or None, negotiated version if it held an initialize)."""
-    if isinstance(payload, list) and not payload:
-        return _rpc_error(None, -32600, "Empty batch"), None
+    if isinstance(payload, list):
+        if not payload:
+            return _rpc_error(None, -32600, "Empty batch"), None
+        if len(payload) > MAX_BATCH_SIZE:
+            return _rpc_error(None, -32600, f"Batch exceeds maximum size ({MAX_BATCH_SIZE})"), None
     messages = payload if isinstance(payload, list) else [payload]
     init_version = None
     responses = []
@@ -4528,12 +4617,61 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
     def _client_address(self):
         address = self.client_address[0]
         if TRUST_PROXY:
-            # The rightmost entry is the one appended by the nearest trusted proxy;
-            # the leftmost entries are caller-controlled and must not key a limiter.
-            forwarded = (self.headers.get('X-Forwarded-For') or '').rsplit(',', 1)[-1].strip()
-            if forwarded:
-                address = forwarded[:64]
+            # The rightmost entry across all X-Forwarded-For header lines is appended
+            # by the nearest trusted proxy; earlier entries are caller-controlled.
+            entries = [
+                part.strip()
+                for raw in (self.headers.get_all('X-Forwarded-For') or ())
+                for part in raw.split(',')
+                if part.strip()
+            ]
+            if entries:
+                address = entries[-1][:64]
         return address
+
+    def _is_https_request(self):
+        if PUBLIC_URL.startswith('https://'):
+            return True
+        if TRUST_PROXY:
+            protos = [
+                part.strip().lower()
+                for raw in (self.headers.get_all('X-Forwarded-Proto') or ())
+                for part in raw.split(',')
+                if part.strip()
+            ]
+            if protos and protos[-1] == 'https':
+                return True
+        return False
+
+    def _host_allowed(self):
+        """Reject DNS-rebound Host headers on loopback bindings."""
+        if not _loopback_bind():
+            return True
+        host_hdr = (self.headers.get('Host') or '').strip()
+        if not host_hdr:
+            return True
+        parsed = _parse_http_origin(f"http://{host_hdr}")
+        if parsed is None:
+            return False
+        hostname = parsed[1]
+        if hostname in ('localhost', '127.0.0.1', '::1'):
+            return True
+        if PUBLIC_URL:
+            try:
+                pub = _parse_http_origin(normalize_public_url(PUBLIC_URL))
+            except ValueError:
+                pub = _parse_http_origin(PUBLIC_URL.rstrip('/'))
+            if pub is not None and hostname == pub[1]:
+                return True
+        if TRUST_PROXY:
+            # Behind a trusted reverse proxy (e.g., Cloudflare Tunnel forwarding Host), allow configured origins.
+            for allowed in ALLOWED_ORIGINS:
+                ap = _parse_http_origin(allowed)
+                if ap is not None and hostname == ap[1]:
+                    return True
+            if self.headers.get_all('X-Forwarded-For') or self.headers.get_all('X-Forwarded-Proto'):
+                return True
+        return False
 
     def _login_origin_allowed(self):
         fetch_site = (self.headers.get('Sec-Fetch-Site') or '').strip().lower()
@@ -4549,6 +4687,7 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         parsed_origin = _parse_http_origin(origin.rstrip('/'))
         if parsed_origin is None:
             return False
+        is_https = self._is_https_request()
         pub = None
         if PUBLIC_URL:
             try:
@@ -4561,7 +4700,9 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         if host:
             host_origin = _parse_http_origin(f"{parsed_origin[0]}://{host}")
             if host_origin is not None and parsed_origin == host_origin:
-                if pub is None or parsed_origin[0] == 'https' or host_origin[1] in ('localhost', '127.0.0.1', '::1'):
+                if parsed_origin[0] == 'https' or host_origin[1] in ('localhost', '127.0.0.1', '::1'):
+                    return True
+                if not is_https and pub is None:
                     return True
         return False
 
@@ -4573,11 +4714,16 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _path(self):
-        return urllib.parse.urlparse(self.path).path.rstrip('/') or '/'
+        return urllib.parse.urlsplit(self.path).path.rstrip('/') or '/'
 
     def _guard(self):
-        """Origin + auth checks shared by every MCP route. Returns True if the request may go on."""
+        """Host + Origin + auth checks shared by every MCP route. Returns True if the request may go on."""
         self.auth_context = None
+        if not self._host_allowed():
+            logger.warning("Rejected %s %s: Host not allowed (host=%r)",
+                           self.command, self._path(), (self.headers.get('Host') or '')[:120])
+            self._send(403, {"error": "Host not allowed"})
+            return False
         if not origin_allowed(self.headers.get('Origin')):
             logger.warning("Rejected %s %s: Origin not allowed (origin=%r)",
                            self.command, self._path(), (self.headers.get('Origin') or '')[:120])
@@ -4600,8 +4746,17 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
 
     def _read_chunked_body(self, limit):
         chunks = bytearray()
+        chunk_count = 0
+        raw_bytes = 0
+        max_raw = limit + 131072
         while True:
+            chunk_count += 1
+            if chunk_count > 4096:
+                return None, 400, "Too many chunks"
             line = self.rfile.readline(4096)
+            raw_bytes += len(line)
+            if raw_bytes > max_raw:
+                return None, 413, "Chunked framing too large"
             if not line or not line.endswith(b'\n'):
                 return None, 400, "Malformed chunked request"
             size_token = line.rstrip(b'\r\n').split(b';', 1)[0].strip()
@@ -4620,9 +4775,11 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             if len(chunks) + size > limit:
                 return None, 413, "Body too large"
             part = self.rfile.read(size)
+            raw_bytes += len(part)
             if len(part) != size:
                 return None, 400, "Incomplete chunk body"
             crlf = self.rfile.readline(4)
+            raw_bytes += len(crlf)
             if crlf not in (b'\r\n', b'\n'):
                 return None, 400, "Malformed chunk terminator"
             chunks += part
@@ -4682,7 +4839,7 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             return None, False
         try:
             return json.loads(data or b'null'), True
-        except ValueError:
+        except (ValueError, RecursionError):
             self._send(400, _rpc_error(None, -32700, "Parse error"))
             return None, False
 
@@ -4692,7 +4849,7 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             return None
         try:
             return json.loads(data)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
 
     def _read_optional_json_body(self, limit=4096):
@@ -4705,7 +4862,7 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             return True
         try:
             parsed = json.loads(data)
-        except ValueError:
+        except (ValueError, RecursionError):
             self._send(400, {"error": "Invalid JSON body"}, {'Cache-Control': 'no-store'})
             return False
         if not isinstance(parsed, dict):
@@ -4942,6 +5099,9 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
 
     def _require_login_api(self):
         wl = _web_login()
+        if READ_ONLY:
+            self._send(403, {"error": "Web login is disabled in read-only mode"}, {'Cache-Control': 'no-store'})
+            return None
         if not self._login_origin_allowed():
             self._send(403, {"error": "Origin not allowed"}, {'Cache-Control': 'no-store'})
             return None
@@ -4959,6 +5119,12 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_login_page(self):
         wl = _web_login()
+        if READ_ONLY:
+            return self._send_html(
+                "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+                "<title>只读模式</title></head><body><h1>网页登录在只读模式下已禁用</h1>"
+                "<p>当前服务以 <code>MCP_READ_ONLY=true</code> 启动，禁止修改账号 Cookie。</p>"
+                "</body></html>", 403)
         if not wl.enabled:
             return self._login_disabled_html()
         session = wl.verify_session(self.headers.get('Cookie'))
@@ -4975,6 +5141,9 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_login_submit(self):
         wl = _web_login()
+        if READ_ONLY:
+            return self._send(403, {"error": "Web login is disabled in read-only mode"},
+                              {'Cache-Control': 'no-store'})
         if not self._login_origin_allowed():
             return self._send(403, {"error": "Origin not allowed"}, {'Cache-Control': 'no-store'})
         if not wl.enabled:
@@ -4986,6 +5155,7 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         try:
             wl.check_password(self._client_address(), password)
         except OAuthError as exc:
+            logger.warning("Web POST /login -> %s %s", exc.status, exc.error)
             if exc.show_form:
                 return self._send_html(wl.password_page(exc.description), exc.status,
                                        referrer_policy='same-origin')
@@ -4995,7 +5165,10 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
                 "<title>验证失败</title></head><body><h1>验证失败</h1><p>"
                 + html_escape(exc.description) + "</p></body></html>", exc.status)
         token, _ = wl.issue_session()
-        self._send_redirect('/login', status=303, headers={'Set-Cookie': wl.set_cookie_header(token)})
+        self._send_redirect(
+            '/login', status=303,
+            headers={'Set-Cookie': wl.set_cookie_header(token, secure=self._is_https_request())},
+        )
 
     def _handle_login_qr(self):
         ctx = self._require_login_api()
@@ -5091,7 +5264,10 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         if session is not None and not wl.verify_csrf(session, params.get('csrf')):
             return self._send_html("<h1>请求无效</h1><p>CSRF 校验失败。</p>", 403)
         wl.revoke_session(session)
-        self._send_redirect('/login', status=303, headers={'Set-Cookie': wl.set_cookie_header('', clear=True)})
+        self._send_redirect(
+            '/login', status=303,
+            headers={'Set-Cookie': wl.set_cookie_header('', clear=True, secure=self._is_https_request())},
+        )
 
     # -- media routes --
     def _handle_player(self):
@@ -5199,15 +5375,17 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             status = getattr(upstream, 'status', 200)
             self.send_response(status)
             self._cors()
-            self.send_header('Content-Type', upstream.headers.get('Content-Type') or 'audio/mpeg')
+            self.send_header('Content-Type', _safe_media_content_type(upstream.headers.get('Content-Type')))
+            self.send_header('Content-Disposition', 'inline; filename="track"')
+            self.send_header('Content-Security-Policy', "default-src 'none'; sandbox")
             for name in ('Content-Length', 'Content-Range', 'Accept-Ranges', 'ETag'):
-                value = upstream.headers.get(name)
+                value = _safe_header_value(upstream.headers.get(name))
                 if value:
                     self.send_header(name, value)
             self.send_header('Cache-Control', 'private, max-age=300')
             self.send_header('Referrer-Policy', 'no-referrer')
             self.send_header('X-Content-Type-Options', 'nosniff')
-            if not upstream.headers.get('Content-Length'):
+            if not _safe_header_value(upstream.headers.get('Content-Length')):
                 self.close_connection = True
                 self.send_header('Connection', 'close')
             self.end_headers()
@@ -5227,14 +5405,16 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
 
     # -- legacy HTTP+SSE (protocol 2024-11-05) --
     def _handle_sse(self):
+        sid = uuid.uuid4().hex
+        outbox = queue.Queue(maxsize=MAX_SSE_QUEUE)
+        with _sessions_lock:
+            if len(_sse_sessions) >= MAX_SSE_SESSIONS:
+                return self._send(503, {"error": "Too many active SSE sessions"})
+            _sse_sessions[sid] = outbox
         try:
             self.connection.settimeout(None)
         except OSError:
             pass
-        sid = uuid.uuid4().hex
-        outbox = queue.Queue()
-        with _sessions_lock:
-            _sse_sessions[sid] = outbox
         self.send_response(200)
         self._cors()
         self.send_header('Content-Type', 'text/event-stream')
@@ -5259,7 +5439,7 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
                 _sse_sessions.pop(sid, None)
 
     def _handle_legacy_post(self):
-        sid = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get('sessionId', [''])[0]
+        sid = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('sessionId', [''])[0]
         with _sessions_lock:
             outbox = _sse_sessions.get(sid)
         if outbox is None:
@@ -5269,7 +5449,10 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             return
         response, _ = handle_payload(payload, getattr(self, 'auth_context', None))
         if response is not None:
-            outbox.put(response)
+            try:
+                outbox.put_nowait(response)
+            except queue.Full:
+                return self._send(429, {"error": "SSE session queue is full"})
         self._send(202)
 
     def log_message(self, format, *args):
@@ -5321,6 +5504,11 @@ def validate_startup():
         if OAUTH_SIGNING_KEY and hmac.compare_digest(
                 OAUTH_PASSWORD.encode(), OAUTH_SIGNING_KEY.encode()):
             raise SystemExit("MCP_OAUTH_PASSWORD must be different from MCP_OAUTH_SIGNING_KEY.")
+        if not OAUTH_SIGNING_KEY and AUTH_TOKEN:
+            logger.warning(
+                "MCP_OAUTH_SIGNING_KEY is unset; falling back to MCP_AUTH_TOKEN as OAuth signing key. "
+                "Set a dedicated MCP_OAUTH_SIGNING_KEY so static bearer holders cannot forge OAuth tokens."
+            )
     if not (AUTH_TOKEN or OAUTH or ALLOW_UNAUTHENTICATED or _loopback_bind()):
         raise SystemExit(
             "A non-loopback listener requires MCP_AUTH_TOKEN or OAuth. "

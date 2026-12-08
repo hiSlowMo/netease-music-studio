@@ -55,12 +55,18 @@ class SongMetadata:
         self.lock = threading.Lock()
         self.slots = threading.BoundedSemaphore(8)
 
+    @staticmethod
+    def _clone_info(info):
+        if not info:
+            return {}
+        return {k: (list(v) if isinstance(v, list) else v) for k, v in info.items()}
+
     def _get(self, core, song_id, cookie, csrf):
         now = time.monotonic()
         with self.lock:
             cached = self.cache.get(song_id)
             if cached and now < cached[0]:
-                return cached[1]
+                return self._clone_info(cached[1])
         with self.slots, core.using_cookie(cookie, csrf):
             result = core.netease_eapi("/api/song/play/about/block/page", {"songId": str(song_id)})
         if core._object(result).get("code") != 200:
@@ -71,11 +77,13 @@ class SongMetadata:
             return {}
         info = {}
         for field in ("styles", "tags"):
-            info[field] = list(dict.fromkeys(value for value in parsed[field]
-                                             if isinstance(value, str) and value.strip()))
+            info[field] = list(dict.fromkeys(
+                " ".join(value.split())[:64] for value in parsed[field]
+                if isinstance(value, str) and value.strip()
+            ))[:12]
         language, bpm = parsed["language"], parsed["bpm"]
         if isinstance(language, str) and language.strip():
-            info["language"] = language
+            info["language"] = " ".join(language.split())[:32]
         if type(bpm) is int and 0 < bpm <= 400:
             info["bpm"] = bpm
         info = {key: value for key, value in info.items() if value}
@@ -83,17 +91,34 @@ class SongMetadata:
             self.cache[song_id] = (now + 3600, info)
             if len(self.cache) > 2048:
                 self.cache.pop(next(iter(self.cache)))
-        return info
+        return self._clone_info(info)
 
     def get_many(self, core, ids):
         ids = list(dict.fromkeys(ids))
         if not ids:
             return {}
+        now = time.monotonic()
+        out = {}
+        missing = []
+        with self.lock:
+            for song_id in ids:
+                cached = self.cache.get(song_id)
+                if cached and now < cached[0]:
+                    out[song_id] = self._clone_info(cached[1])
+                else:
+                    missing.append(song_id)
+        if not missing:
+            return out
         cookie, csrf = core._active_cookie_and_csrf()
-        with ThreadPoolExecutor(max_workers=min(len(ids), 6)) as executor:
+        if len(missing) == 1:
+            out[missing[0]] = self._get(core, missing[0], cookie, csrf)
+            return out
+        with ThreadPoolExecutor(max_workers=min(len(missing), 6)) as executor:
             jobs = {song_id: executor.submit(self._get, core, song_id, cookie, csrf)
-                    for song_id in ids}
-            return {song_id: job.result() for song_id, job in jobs.items()}
+                    for song_id in missing}
+            for song_id, job in jobs.items():
+                out[song_id] = job.result()
+        return out
 
 
 def _weighted_shares(weighted_counter, top=10):

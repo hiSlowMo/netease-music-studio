@@ -54,6 +54,7 @@ class _AccountCore:
 
 class TogetherApi:
     def __init__(self, core, cookie=None):
+        self._has_dedicated_cookie = bool(cookie)
         self.core = _AccountCore(core, cookie) if cookie else core
 
     def _ok(self, operation, result):
@@ -154,13 +155,23 @@ class TogetherApi:
             '/msg/private/history', {'userId': str(uid), 'limit': limit, 'time': 0, 'total': 'true'}))
 
     # -- songs --
+    @staticmethod
+    def _numeric_song_id(song_id):
+        text = str(song_id).strip() if song_id is not None and not isinstance(song_id, bool) else ''
+        if not text.isascii() or not text.isdigit() or int(text) <= 0:
+            return None
+        return int(text)
+
     def song(self, song_id):
-        r = self.core.netease_request('/api/v3/song/detail', data={'c': json.dumps([{'id': int(song_id)}])})
+        sid = self._numeric_song_id(song_id)
+        if sid is None:
+            return {'id': str(song_id), 'name': f'歌曲 {song_id}', 'artist': '未知歌手', 'album': None, 'duration_ms': 0}
+        r = self.core.netease_request('/api/v3/song/detail', data={'c': json.dumps([{'id': sid}])})
         songs = r.get('songs') or [] if isinstance(r, dict) else []
         if not songs:
-            return {'id': str(song_id), 'name': f'歌曲 {song_id}', 'artist': '未知歌手', 'album': None, 'duration_ms': 0}
+            return {'id': str(sid), 'name': f'歌曲 {sid}', 'artist': '未知歌手', 'album': None, 'duration_ms': 0}
         s = songs[0]
-        return {'id': str(s.get('id')), 'name': _clean(s.get('name')) or f'歌曲 {song_id}',
+        return {'id': str(s.get('id')), 'name': _clean(s.get('name')) or f'歌曲 {sid}',
                 'artist': ' / '.join(_clean(a.get('name')) or '?' for a in s.get('ar') or []) or '未知歌手',
                 'album': _clean((s.get('al') or {}).get('name')), 'duration_ms': int(s.get('dt') or 0)}
 
@@ -181,7 +192,10 @@ class TogetherApi:
         return info
 
     def lyrics(self, song_id):
-        r = self.core.netease_request(f'/api/song/lyric?id={int(song_id)}&lv=1&tv=1', method='GET')
+        sid = self._numeric_song_id(song_id)
+        if sid is None:
+            return None, None
+        r = self.core.netease_request(f'/api/song/lyric?id={sid}&lv=1&tv=1', method='GET')
         if not isinstance(r, dict) or r.get('code') != 200:
             return None, None
         return (r.get('lrc') or {}).get('lyric'), (r.get('tlyric') or {}).get('lyric')
@@ -191,7 +205,10 @@ class TogetherApi:
 
     def realtime_credentials(self):
         now_ms = int(time.time() * 1000)
-        kept = [p.strip() for p in self.core.current_cookie().split(';')
+        raw_cookie = (self.core.current_cookie() or '').strip()
+        if raw_cookie and '=' not in raw_cookie:
+            raw_cookie = f'MUSIC_U={raw_cookie}'
+        kept = [p.strip() for p in raw_cookie.split(';')
                 if p.strip() and p.strip().split('=', 1)[0].strip().lower() not in self._CLIENT_COOKIE_KEYS]
         cookie = '; '.join(kept + ['osver=15.5', 'os=osx', 'appver=3.1.10.5100', 'channel=netease',
                                    'versioncode=140', f'buildver={now_ms // 1000}', 'resolution=1920x1080',

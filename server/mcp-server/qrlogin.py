@@ -666,6 +666,8 @@ class WebLoginManager:
     _SESSION_TTL = 10 * 60
     _QR_TTL = 5 * 60
     _LOGIN_WINDOW = 15 * 60
+    _MAX_FAILED_IPS = 4_096
+    _MAX_ACTIVE_SESSIONS = 256
     COOKIE_NAME = "nms_login_session"
 
     def __init__(self, *, signing_key: bytes, oauth_provider=None, static_token: str = "",
@@ -680,6 +682,7 @@ class WebLoginManager:
         self._global_failures: list[int] = []
         self._next_login_attempt = 0
         self._qr_sessions: dict[str, dict] = {}
+        self._active_sessions: dict[str, int] = {}
         self._revoked_sessions: dict[str, int] = {}
 
     @property
@@ -715,19 +718,30 @@ class WebLoginManager:
             if hmac.compare_digest(str(password).encode(), self._static_token.encode()):
                 self._failed_logins.pop(address, None)
                 return
+            if address not in self._failed_logins and len(self._failed_logins) >= self._MAX_FAILED_IPS:
+                self._failed_logins.pop(next(iter(self._failed_logins)))
             self._failed_logins.setdefault(address, []).append(now)
             self._global_failures.append(now)
             raise OAuthError("access_denied", "凭据错误", 200, show_form=True)
 
     def issue_session(self) -> tuple[str, dict]:
         now = int(self._now())
+        exp = now + self._SESSION_TTL
+        jti = secrets.token_urlsafe(16)
         claims = {
             "typ": "admin_login",
-            "jti": secrets.token_urlsafe(16),
+            "jti": jti,
             "csrf": secrets.token_urlsafe(24),
             "iat": now,
-            "exp": now + self._SESSION_TTL,
+            "exp": exp,
         }
+        with self._lock:
+            for old_jti, old_exp in list(self._active_sessions.items()):
+                if old_exp <= now:
+                    self._active_sessions.pop(old_jti, None)
+            if len(self._active_sessions) >= self._MAX_ACTIVE_SESSIONS:
+                self._active_sessions.pop(next(iter(self._active_sessions)))
+            self._active_sessions[jti] = exp
         return _sign(self._secret, self._context, claims), claims
 
     def verify_session(self, cookie_header: str | None) -> dict | None:
@@ -749,7 +763,10 @@ class WebLoginManager:
             for jti, exp in list(self._revoked_sessions.items()):
                 if exp <= now:
                     self._revoked_sessions.pop(jti, None)
-            if claims["jti"] in self._revoked_sessions:
+            for jti, exp in list(self._active_sessions.items()):
+                if exp <= now:
+                    self._active_sessions.pop(jti, None)
+            if claims["jti"] in self._revoked_sessions or claims["jti"] not in self._active_sessions:
                 return None
         return claims
 
@@ -766,6 +783,7 @@ class WebLoginManager:
         except (TypeError, ValueError):
             exp = 0
         with self._lock:
+            self._active_sessions.pop(jti, None)
             for old_jti, old_exp in list(self._revoked_sessions.items()):
                 if old_exp <= now:
                     self._revoked_sessions.pop(old_jti, None)
@@ -780,7 +798,7 @@ class WebLoginManager:
             return False
         return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("ascii"))
 
-    def set_cookie_header(self, token: str, clear: bool = False) -> str:
+    def set_cookie_header(self, token: str, clear: bool = False, secure: bool | None = None) -> str:
         attrs = [
             f"{self.COOKIE_NAME}={'' if clear else token}",
             "Path=/login",
@@ -788,7 +806,7 @@ class WebLoginManager:
             "SameSite=Strict",
             f"Max-Age={0 if clear else self._SESSION_TTL}",
         ]
-        if self._secure_cookie:
+        if self._secure_cookie if secure is None else bool(secure):
             attrs.append("Secure")
         return "; ".join(attrs)
 

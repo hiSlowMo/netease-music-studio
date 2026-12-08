@@ -36,6 +36,8 @@ try {
 let chatroom = null;
 let roomNumber = null;
 let pendingEnter = null;
+let activeTicketChild = null;
+let cmdQueue = Promise.resolve();
 
 function runtime() {
   if (chatroom) return chatroom;
@@ -73,7 +75,15 @@ const sendRids = new Map();
 function requestTicket(accId, token, number) {
   const dataDir = mkdtempSync(join(tmpdir(), "ncm-nim-"));
   const child = fork(fileURLToPath(new URL("./ticket.mjs", import.meta.url)), [], {
-    stdio: ["ignore", "ignore", "pipe", "ipc"],
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+  });
+  activeTicketChild = child;
+  const cleanupDir = () => {
+    try { rmSync(dataDir, { recursive: true, force: true }); } catch {}
+  };
+  child.once("exit", () => {
+    if (activeTicketChild === child) activeTicketChild = null;
+    cleanupDir();
   });
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("room ticket timed out")), TICKET_TIMEOUT_MS);
@@ -85,8 +95,8 @@ function requestTicket(accId, token, number) {
     child.once("exit", (code) => { clearTimeout(timer); reject(new Error(`ticket process exited code=${code}`)); });
     child.send({ appKey: APP_KEY, dataDir, accId, token, roomNumber: number });
   }).finally(() => {
-    child.kill("SIGKILL");
-    try { rmSync(dataDir, { recursive: true, force: true }); } catch {}
+    try { child.kill("SIGKILL"); } catch {}
+    if (child.exitCode !== null || child.signalCode !== null) cleanupDir();
   });
 }
 
@@ -132,19 +142,25 @@ const handlers = {
     emit({ ev: "disconnected", rid: cmd.rid });
   },
   async shutdown() {
+    if (activeTicketChild) { try { activeTicketChild.kill("SIGKILL"); } catch {} }
     if (chatroom && roomNumber !== null) { try { chatroom.exit(roomNumber, ""); } catch {} }
     process.exit(0);
   },
 };
 
-createInterface({ input: process.stdin }).on("line", async (line) => {
+createInterface({ input: process.stdin }).on("line", (line) => {
   let cmd;
   try { cmd = JSON.parse(line); } catch { return; }
   const handler = handlers[cmd.op];
   if (!handler) return emit({ ev: "error", rid: cmd.rid, op: cmd.op, message: "unknown op" });
-  try { await handler(cmd); } catch (error) {
-    emit({ ev: "error", rid: cmd.rid, op: cmd.op, message: String(error?.message || error) });
-  }
-}).on("close", () => process.exit(0));
+  cmdQueue = cmdQueue.then(async () => {
+    try { await handler(cmd); } catch (error) {
+      emit({ ev: "error", rid: cmd.rid, op: cmd.op, message: String(error?.message || error) });
+    }
+  });
+}).on("close", () => {
+  if (activeTicketChild) { try { activeTicketChild.kill("SIGKILL"); } catch {} }
+  process.exit(0);
+});
 
 emit({ ev: "ready" });

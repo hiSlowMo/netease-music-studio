@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Run playback widget Node tests
+        run: node --test tests/playback_widget.test.cjs
+      - name: Syntax-check Listen Together Node sidecar scripts
+        run: |
+          node --check server/mcp-server/together/nim/sidecar.mjs
+          node --check server/mcp-server/together/nim/ticket.mjs

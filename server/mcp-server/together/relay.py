@@ -151,17 +151,31 @@ class RelayBridge:
         ready = self.client.ready()
         self.status['state'] = 'ok' if ready else 'waiting_body'
         self.store.drop_stale_events(STALE_EVENT_S)
+        forward_error = None
         if ready:
-            self.forward()
+            try:
+                self.forward()
+            except Exception as exc:
+                forward_error = exc
         self.collect()
         self.deliver_one()
+        if forward_error is not None:
+            raise forward_error
 
     def forward(self):
         for key, payload in self.store.pending_events():
-            result = self.client.call('/app/send', {
-                'text': payload['text'], 'attachments': payload['attachments'], 'api_session': self.session,
-                'reply_route': payload['route'], 'client_message_id': key, **({'quiet': True} if payload.get('quiet') else {})})
-            self.store.mark_forwarded(key, result['id'])
+            try:
+                result = self.client.call('/app/send', {
+                    'text': payload['text'], 'attachments': payload['attachments'], 'api_session': self.session,
+                    'reply_route': payload['route'], 'client_message_id': key,
+                    **({'quiet': True} if payload.get('quiet') else {})})
+                self.store.mark_forwarded(key, result['id'])
+            except urllib.error.HTTPError as e:
+                if 400 <= e.code < 500 and e.code not in (401, 403, 408, 429):
+                    logger.warning("relay rejected event %s with HTTP %s; dropping", key, e.code)
+                    self.store.drop_event(key)
+                    continue
+                raise
 
     def collect(self):
         cursor = int(self.store.get('relay_cursor', 0))

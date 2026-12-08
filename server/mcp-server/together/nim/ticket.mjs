@@ -23,4 +23,5 @@ process.once("message", async (req) => {
   }
 });
 
-setInterval(() => {}, 60_000);
+process.on("disconnect", () => process.exit(0));
+setTimeout(() => process.exit(1), 25_000);

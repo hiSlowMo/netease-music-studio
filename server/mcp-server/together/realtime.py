@@ -91,6 +91,8 @@ def _int(value):
 
 def decode_playback(raw):
     """A NIM room message -> playback event dict, or None if it is not one."""
+    if not isinstance(raw, dict) or _int(raw.get('msg_type_')) != 100:
+        return None
     envelope = _find_envelope(raw)
     if envelope is None:
         return None
@@ -106,7 +108,7 @@ def decode_playback(raw):
         'status': status if status in ('PLAY', 'PAUSE') else 'UNKNOWN',
         'server_seq': _int(cmd.get('serverSeq')) if cmd.get('serverSeq') is not None else _int(envelope.get('serverSeq')),
         'client_seq': _int(cmd.get('clientSeq')),
-        'sender_id': None if not isinstance(raw, dict) or raw.get('from_id_') in (None, '') else str(raw['from_id_']),
+        'sender_id': None if raw.get('from_id_') in (None, '') else str(raw['from_id_']),
     }
 
 
@@ -173,6 +175,17 @@ def node_available(node=None):
     return shutil.which(node) is not None and os.path.isdir(os.path.join(NIM_DIR, 'node_modules', 'node-nim'))
 
 
+_SIDECAR_STRIPPED_PREFIXES = ('NETEASE_', 'MCP_', 'TOGETHER_', 'COMPANION_')
+
+
+def _sidecar_env():
+    """Strip server credentials and extension tokens before spawning the Node IM sidecar."""
+    return {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(_SIDECAR_STRIPPED_PREFIXES)
+    }
+
+
 class NimSidecar:
     """Owns the Node process. on_event(dict) is called from a reader thread."""
 
@@ -181,6 +194,7 @@ class NimSidecar:
         self.node = node or os.environ.get('TOGETHER_NODE') or 'node'
         self.proc = None
         self.lock = threading.Lock()
+        self._waiters_lock = threading.Lock()
         self.waiters = {}  # request id -> [threading.Event, result]
         self.connected = False
 
@@ -190,41 +204,72 @@ class NimSidecar:
         self.connected = False
         self.proc = subprocess.Popen([self.node, os.path.join(NIM_DIR, 'sidecar.mjs')], cwd=NIM_DIR,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     text=True, encoding='utf-8', bufsize=1)
+                                     text=True, encoding='utf-8', bufsize=1, env=_sidecar_env())
         threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
         threading.Thread(target=self._log_stderr, args=(self.proc,), daemon=True).start()
 
     def _read(self, proc):
-        for line in proc.stdout:
+        try:
+            for line in proc.stdout:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if proc is self.proc:
+                    if event.get('ev') in ('connected',):
+                        self.connected = True
+                    elif event.get('ev') in ('exit', 'disconnected') or (event.get('ev') == 'link' and event.get('condition') == 2):
+                        self.connected = False
+                rid = event.get('rid')
+                if rid:
+                    with self._waiters_lock:
+                        waiter = self.waiters.get(rid)
+                    if waiter is not None:
+                        waiter[1] = event
+                        waiter[0].set()
+                try:
+                    self.on_event(event)
+                except Exception as e:  # never let a handler kill the reader
+                    logger.error("together event handler failed: %s: %s", type(e).__name__, e)
+        finally:
             try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if event.get('ev') in ('connected',):
-                self.connected = True
-            elif event.get('ev') in ('exit', 'disconnected') or (event.get('ev') == 'link' and event.get('condition') == 2):
+                proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if proc is self.proc:
                 self.connected = False
-            rid = event.get('rid')
-            if rid and rid in self.waiters:
-                waiter = self.waiters[rid]
-                waiter[1] = event
-                waiter[0].set()
-            try:
-                self.on_event(event)
-            except Exception as e:  # never let a handler kill the reader
-                logger.error("together event handler failed: %s: %s", type(e).__name__, e)
-        self.connected = False
-        self.on_event({'ev': 'process_exit', 'code': proc.poll()})
+                with self._waiters_lock:
+                    pending = list(self.waiters.values())
+                exit_event = {'ev': 'error', 'message': 'sidecar exited'}
+                for waiter in pending:
+                    if waiter[1] is None:
+                        waiter[1] = exit_event
+                    waiter[0].set()
+                try:
+                    self.on_event({'ev': 'process_exit', 'code': proc.poll()})
+                except Exception as e:
+                    logger.error("together process_exit handler failed: %s: %s", type(e).__name__, e)
 
     def _log_stderr(self, proc):
-        for line in proc.stderr:
-            logger.debug("nim: %s", line.rstrip()[:300])
+        try:
+            for line in proc.stderr:
+                logger.debug("nim: %s", line.rstrip()[:300])
+        finally:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
 
     def request(self, op, timeout, **fields):
         """Send a command and wait for the event that answers it (same rid)."""
         rid = uuid.uuid4().hex
         waiter = [threading.Event(), None]
-        self.waiters[rid] = waiter
+        with self._waiters_lock:
+            self.waiters[rid] = waiter
         try:
             with self.lock:
                 self._start()
@@ -236,7 +281,8 @@ class NimSidecar:
         except OSError as e:
             return {'ev': 'error', 'op': op, 'message': f'sidecar unavailable: {type(e).__name__}'}
         finally:
-            self.waiters.pop(rid, None)
+            with self._waiters_lock:
+                self.waiters.pop(rid, None)
 
     def connect(self, chat_room_id, credentials, profile):
         return self.request('connect', 45, chatRoomId=str(chat_room_id), accId=credentials['acc_id'],
@@ -253,14 +299,24 @@ class NimSidecar:
         self.connected = False
 
     def stop(self):
-        proc = self.proc
+        with self.lock:
+            proc = self.proc
+            if proc and proc.poll() is None:
+                try:
+                    proc.stdin.write('{"op":"shutdown"}\n')
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                except OSError:
+                    pass
         if proc and proc.poll() is None:
             try:
-                proc.stdin.write('{"op":"shutdown"}\n')
-                proc.stdin.flush()
                 proc.wait(3)
-            except (OSError, subprocess.TimeoutExpired):
+            except subprocess.TimeoutExpired:
                 proc.kill()
+                try:
+                    proc.wait(2)
+                except subprocess.TimeoutExpired:
+                    pass
         self.connected = False
 
 

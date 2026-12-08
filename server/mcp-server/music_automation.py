@@ -41,7 +41,7 @@ def next_occurrence(anchor, cadence, now):
 def schedule_view(row, *, include_result=False, now=None):
     instant = time.time() if now is None else now
     status = row["last_status"]
-    if status == "running" and row["lease_until"] <= instant:
+    if status == "running" and (row["lease_until"] is None or row["lease_until"] <= instant):
         status = "interrupted"
     result = {
         "schedule_id": row["id"], "workflow": row["workflow"], "options": json.loads(row["options"]),
@@ -108,7 +108,7 @@ class MusicScheduler:
                 return {"error": "Music schedule not found."}
             now = time.time()
             if action == "remove":
-                if row["last_status"] == "running" and row["lease_until"] > now:
+                if row["last_status"] == "running" and row["lease_until"] is not None and row["lease_until"] > now:
                     return {"error": "This music schedule is running."}
                 conn.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
                 return {"schedule_id": schedule_id, "status": "removed"}
@@ -133,7 +133,7 @@ class MusicScheduler:
                     return {"error": "Music schedule not found."}
                 if not row["enabled"]:
                     return {"error": "Music schedule is paused."}
-                if row["last_status"] == "running" and row["lease_until"] > now:
+                if row["last_status"] == "running" and row["lease_until"] is not None and row["lease_until"] > now:
                     return {"error": "This music schedule is already running."}
             else:
                 row = conn.execute("""
@@ -160,7 +160,10 @@ class MusicScheduler:
                 return False
             row = conn.execute("SELECT enabled, run_id, lease_until FROM schedules WHERE id = ?",
                                (schedule_id,)).fetchone()
-            return bool(row and row["enabled"] and row["run_id"] == run_id and row["lease_until"] > time.time())
+            return bool(
+                row and row["enabled"] and row["run_id"] == run_id
+                and row["lease_until"] is not None and row["lease_until"] > time.time()
+            )
 
     def run(self, identity, schedule_id=None):
         owner = identity[0]
@@ -203,7 +206,7 @@ class MusicScheduler:
             while not self.closed.is_set():
                 try:
                     completed = self.tick()
-                except (OSError, sqlite3.Error, ValueError) as error:
+                except Exception as error:
                     self.logger.warning("Could not process music schedule (%s)", type(error).__name__)
                     completed = None
                 self.closed.wait(1 if completed else 15)

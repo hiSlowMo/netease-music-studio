@@ -25,6 +25,7 @@ TOOL = {
                     "style/tag/BPM/chorus notes. Takes a few seconds; one song at a time."),
     "inputSchema": {"type": "object", "properties": {"song_id": {"type": "integer", "description": "Song ID"}},
                     "required": ["song_id"]},
+    "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
 }
 
 
@@ -80,14 +81,14 @@ def song_sketch(params):
     if not _busy.acquire(blocking=False):
         return {"error": "正在听另一首，等几秒再试"}
     try:
+        url, trial = _audio_url(core, song_id)
+        if not url:
+            return {"error": "拿不到这首歌的音频（可能需要会员、已下架或地区限制）", "song_id": song_id}
         # title and NetEase's notes are fetched while the audio downloads
         side = {}
         helper = threading.Thread(target=lambda: side.update(song=_title(core, song_id), notes=_netease_notes(core, song_id)),
                                   daemon=True)
         helper.start()
-        url, trial = _audio_url(core, song_id)
-        if not url:
-            return {"error": "拿不到这首歌的音频（可能需要会员、已下架或地区限制）", "song_id": song_id}
         data = _download(url, core)
         decoded = miniaudio.decode(data, output_format=miniaudio.SampleFormat.FLOAT32,
                                    nchannels=1, sample_rate=SAMPLE_RATE)

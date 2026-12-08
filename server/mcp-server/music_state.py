@@ -305,8 +305,8 @@ _STATE_SCHEMA = """
     );
     CREATE INDEX IF NOT EXISTS listening_sessions_owner_time ON listening_sessions(owner, started_at DESC);
     CREATE TABLE IF NOT EXISTS rec_experiment_arms (
-        arm_id TEXT PRIMARY KEY,
         owner TEXT NOT NULL,
+        arm_id TEXT NOT NULL,
         request_id TEXT,
         batch_id TEXT,
         arm_type TEXT NOT NULL,
@@ -315,7 +315,8 @@ _STATE_SCHEMA = """
         final_song_ids_json TEXT NOT NULL,
         rejected_json TEXT,
         rationale_json TEXT,
-        created_at REAL NOT NULL
+        created_at REAL NOT NULL,
+        PRIMARY KEY (owner, arm_id)
     );
     CREATE INDEX IF NOT EXISTS rec_exp_arms_owner_time ON rec_experiment_arms(owner, created_at DESC);
 """
@@ -413,7 +414,13 @@ class MusicState:
                 pass
             else:
                 os.close(descriptor)
-            with closing(sqlite3.connect(self.path, timeout=5)) as conn:
+            with closing(sqlite3.connect(self.path, timeout=15)) as conn:
+                conn.execute("PRAGMA busy_timeout = 15000")
+                try:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                    conn.execute("PRAGMA synchronous = NORMAL")
+                except sqlite3.Error:
+                    pass
                 conn.executescript(_STATE_SCHEMA)
                 for table_name, migrations in (
                     ("rec_feedback", _FEEDBACK_MIGRATIONS),
@@ -422,7 +429,11 @@ class MusicState:
                     existing_cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
                     for col_name, col_def in migrations:
                         if col_name not in existing_cols:
-                            conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
+                            try:
+                                conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
+                            except sqlite3.OperationalError as exc:
+                                if "duplicate column" not in str(exc).lower():
+                                    raise
                 sess_info = conn.execute("PRAGMA table_info(listening_sessions)").fetchall()
                 sess_pk = {row[1] for row in sess_info if row[5] > 0}
                 if sess_info and sess_pk != {"owner", "session_id"}:
@@ -461,29 +472,102 @@ class MusicState:
                             "CREATE INDEX IF NOT EXISTS listening_sessions_owner_time "
                             "ON listening_sessions(owner, started_at DESC)"
                         )
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS rec_feedback_owner_idem ON rec_feedback(owner, idempotency_key)"
-                )
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS rec_feedback_owner_req ON rec_feedback(owner, request_id)"
-                )
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS rec_feedback_owner_imp ON rec_feedback(owner, impression_id)"
-                )
+                arm_info = conn.execute("PRAGMA table_info(rec_experiment_arms)").fetchall()
+                arm_pk = {row[1] for row in arm_info if row[5] > 0}
+                if arm_info and arm_pk != {"owner", "arm_id"}:
+                    with conn:
+                        conn.execute("DROP TABLE IF EXISTS rec_experiment_arms_new")
+                        conn.execute("""
+                            CREATE TABLE rec_experiment_arms_new (
+                                owner TEXT NOT NULL,
+                                arm_id TEXT NOT NULL,
+                                request_id TEXT,
+                                batch_id TEXT,
+                                arm_type TEXT NOT NULL,
+                                source_agent TEXT,
+                                candidate_pool_ids_json TEXT,
+                                final_song_ids_json TEXT NOT NULL,
+                                rejected_json TEXT,
+                                rationale_json TEXT,
+                                created_at REAL NOT NULL,
+                                PRIMARY KEY (owner, arm_id)
+                            )
+                        """)
+                        conn.execute("""
+                            INSERT OR REPLACE INTO rec_experiment_arms_new
+                                (owner, arm_id, request_id, batch_id, arm_type, source_agent,
+                                 candidate_pool_ids_json, final_song_ids_json, rejected_json, rationale_json, created_at)
+                            SELECT owner, arm_id, request_id, batch_id, arm_type, source_agent,
+                                   candidate_pool_ids_json, final_song_ids_json, rejected_json, rationale_json, created_at
+                            FROM rec_experiment_arms
+                        """)
+                        conn.execute("DROP TABLE rec_experiment_arms")
+                        conn.execute("ALTER TABLE rec_experiment_arms_new RENAME TO rec_experiment_arms")
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS rec_exp_arms_owner_time "
+                            "ON rec_experiment_arms(owner, created_at DESC)"
+                        )
+                with conn:
+                    conn.execute("""
+                        UPDATE rec_feedback SET idempotency_key = NULL
+                        WHERE idempotency_key IS NOT NULL AND id NOT IN (
+                            SELECT MIN(id) FROM rec_feedback
+                            WHERE idempotency_key IS NOT NULL
+                            GROUP BY owner, idempotency_key
+                        )
+                    """)
+                    conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS rec_feedback_owner_idem_uniq "
+                        "ON rec_feedback(owner, idempotency_key) WHERE idempotency_key IS NOT NULL"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS rec_feedback_owner_idem ON rec_feedback(owner, idempotency_key)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS rec_feedback_owner_req ON rec_feedback(owner, request_id)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS rec_feedback_owner_imp ON rec_feedback(owner, impression_id)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS song_entities_updated ON song_entities(updated_at DESC)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS rec_exposure_owner_batch ON rec_exposure_events(owner, batch_id)"
+                    )
             self.initialized = True
 
     @contextmanager
-    def connect(self, *, create=True):
+    def connect(self, *, create=True, immediate=False):
         if not create and not os.path.isfile(self.path):
             yield None
             return
         self._prepare()
-        with closing(sqlite3.connect(self.path, timeout=5)) as conn, conn:
+        if immediate:
+            conn = sqlite3.connect(self.path, timeout=15, isolation_level=None)
             conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA busy_timeout = 15000")
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield conn
+                    conn.execute("COMMIT")
+                except BaseException:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
+            finally:
+                conn.close()
+            return
+        with closing(sqlite3.connect(self.path, timeout=15)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 15000")
             yield conn
 
     def record_play(self, owner, event_id, song_id, started_at, seconds):
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             conn.execute("""
                 INSERT INTO listening (owner, event_id, song_id, started_at, seconds)
                 VALUES (?, ?, ?, ?, ?)
@@ -585,21 +669,34 @@ class MusicState:
         if row is None and song_id is not None:
             row = conn.execute(
                 "SELECT impression_id, stage FROM rec_exposure_events "
-                "WHERE owner = ? AND song_id = ? ORDER BY created_at DESC LIMIT 1",
+                "WHERE owner = ? AND song_id = ? AND stage != 'candidate' ORDER BY created_at DESC LIMIT 1",
                 (owner, str(song_id)),
             ).fetchone()
+            if row is None and stage in ("candidate", "generated"):
+                row = conn.execute(
+                    "SELECT impression_id, stage FROM rec_exposure_events "
+                    "WHERE owner = ? AND song_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (owner, str(song_id)),
+                ).fetchone()
         if row is not None:
             cur_order = EXPOSURE_STAGE_ORDER.get(row["stage"], -1)
             new_stage = stage if target_order > cur_order else row["stage"]
             conn.execute(
                 "UPDATE rec_exposure_events SET stage = ?, updated_at = ?, "
-                "source_agent = COALESCE(?, source_agent) WHERE impression_id = ?",
-                (new_stage, now, source_agent, row["impression_id"]),
+                "source_agent = COALESCE(?, source_agent) WHERE owner = ? AND impression_id = ?",
+                (new_stage, now, source_agent, owner, row["impression_id"]),
             )
             return row["impression_id"]
         if create_if_missing and song_id is not None:
             import uuid
             imp_id = impression_id or f"imp_{uuid.uuid4().hex[:12]}"
+            if impression_id:
+                conflict = conn.execute(
+                    "SELECT owner FROM rec_exposure_events WHERE impression_id = ?",
+                    (imp_id,),
+                ).fetchone()
+                if conflict is not None and conflict["owner"] != owner:
+                    imp_id = f"imp_{uuid.uuid4().hex[:12]}"
             req_id = request_id or f"req_ext_{int(now)}"
             b_id = batch_id or f"batch_ext_{int(now)}"
             conn.execute("""
@@ -721,7 +818,7 @@ class MusicState:
             else "full"
         )
 
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             imp_artists, imp_styles, imp_moods, imp_sources = [], [], [], []
             imp_lang, imp_decade = None, None
             prev_converted = 0
@@ -892,14 +989,20 @@ class MusicState:
                         if req_row:
                             clean_req_id = req_row["request_id"]
 
-            artists_json = json.dumps(merged_artists, ensure_ascii=False) if merged_artists else None
+            stored_artists = _norm_list(artists) if action == "unblock" else merged_artists
+            artists_json = json.dumps(stored_artists, ensure_ascii=False) if stored_artists else None
             styles_json = json.dumps(merged_styles, ensure_ascii=False) if merged_styles else None
             moods_json = json.dumps(merged_moods, ensure_ascii=False) if merged_moods else None
             sources_json = json.dumps(merged_sources, ensure_ascii=False) if merged_sources else None
             explicit_json = json.dumps(clean_explicit, ensure_ascii=False) if clean_explicit else None
             tags_json = json.dumps(clean_tags, ensure_ascii=False) if clean_tags else None
 
+            applied_weight = effective_weight
             if revised_row_id is not None:
+                prev_row = conn.execute(
+                    "SELECT action, song_id, artist, artists_json FROM rec_feedback WHERE owner = ? AND id = ?",
+                    (owner, revised_row_id),
+                ).fetchone()
                 feedback_id = revised_row_id
                 conn.execute("""
                     UPDATE rec_feedback SET
@@ -908,7 +1011,7 @@ class MusicState:
                         rating = ?, reason_tags = ?, scope = ?,
                         artists_json = ?, styles_json = ?, moods_json = ?,
                         sources_json = ?, explicit_dims_json = ?,
-                        idempotency_key = COALESCE(?, idempotency_key),
+                        idempotency_key = COALESCE(idempotency_key, ?),
                         request_id = COALESCE(?, request_id),
                         impression_id = COALESCE(?, impression_id),
                         source_agent = COALESCE(?, source_agent),
@@ -917,7 +1020,7 @@ class MusicState:
                     WHERE id = ?
                 """, (
                     now, action,
-                    merged_artists[0] if merged_artists else None,
+                    stored_artists[0] if stored_artists else None,
                     merged_styles[0] if merged_styles else None,
                     merged_moods[0] if merged_moods else None,
                     merged_lang, merged_decade,
@@ -927,12 +1030,13 @@ class MusicState:
                     clean_idem, clean_req_id, linked_imp_id, clean_agent, clean_channel,
                     eff_event_origin, revised_row_id,
                 ))
+                if prev_row is not None:
+                    self._sync_block_removal_conn(conn, owner, prev_row, new_action=action)
                 self._rebuild_bandit_conn(conn, owner, now=now)
             else:
                 if action != "unblock" and effective_weight != 0.0:
-                    applied_weight = effective_weight
                     if origin == "explicit" and effective_weight < 0 and prev_converted == 1:
-                        applied_weight = effective_weight - 0.5
+                        applied_weight = round(effective_weight - 0.5, 4)
                     updated = self._apply_signal_conn(
                         conn, owner, weight=applied_weight, now=now, song_id=song_key,
                         artists=merged_artists, styles=merged_styles, moods=merged_moods,
@@ -945,12 +1049,12 @@ class MusicState:
                                 "UPDATE rec_impressions SET converted = 2 WHERE owner = ? AND song_id = ? AND converted = 0",
                                 (owner, song_key),
                             )
-                        elif effective_weight > 0:
+                        elif applied_weight > 0:
                             conn.execute(
                                 "UPDATE rec_impressions SET converted = 1 WHERE owner = ? AND song_id = ?",
                                 (owner, song_key),
                             )
-                        elif effective_weight < 0:
+                        elif applied_weight < 0:
                             conn.execute(
                                 "UPDATE rec_impressions SET converted = -1 WHERE owner = ? AND song_id = ?",
                                 (owner, song_key),
@@ -964,12 +1068,12 @@ class MusicState:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     owner, now, action, song_key,
-                    merged_artists[0] if merged_artists else None,
+                    stored_artists[0] if stored_artists else None,
                     merged_styles[0] if merged_styles else None,
                     merged_moods[0] if merged_moods else None,
                     merged_lang, merged_decade,
                     merged_sources[0] if merged_sources else None,
-                    effective_weight, clean_note, rating, tags_json, effective_scope, origin,
+                    applied_weight, clean_note, rating, tags_json, effective_scope, origin,
                     artists_json, styles_json, moods_json, sources_json, explicit_json,
                     clean_idem, clean_req_id, linked_imp_id, clean_agent, clean_channel, eff_event_origin,
                 ))
@@ -979,6 +1083,11 @@ class MusicState:
                     SELECT id FROM rec_feedback WHERE owner = ? ORDER BY created_at DESC, id DESC LIMIT ?
                 )
             """, (owner, owner, _MAX_FEEDBACK_ROWS))
+            conn.execute("""
+                DELETE FROM rec_bandit WHERE owner = ? AND rowid NOT IN (
+                    SELECT rowid FROM rec_bandit WHERE owner = ? ORDER BY updated_at DESC LIMIT 4000
+                )
+            """, (owner, owner))
             total = conn.execute("SELECT COUNT(*) FROM rec_feedback WHERE owner = ?", (owner,)).fetchone()[0]
         res = {
             "feedback_id": feedback_id,
@@ -1000,12 +1109,46 @@ class MusicState:
             res["revised"] = True
         return res
 
+    @staticmethod
+    def _sync_block_removal_conn(conn, owner, old_row, *, new_action=None):
+        """Remove song/artist entries from rec_blocks if a block feedback row was deleted or changed."""
+        old_action = old_row["action"]
+        if old_action == "block_song" and new_action != "block_song" and old_row["song_id"]:
+            still_blocked = conn.execute(
+                "SELECT 1 FROM rec_feedback WHERE owner = ? AND action = 'block_song' AND song_id = ? LIMIT 1",
+                (owner, old_row["song_id"]),
+            ).fetchone()
+            if not still_blocked:
+                conn.execute(
+                    "DELETE FROM rec_blocks WHERE owner = ? AND kind = 'song' AND value = ?",
+                    (owner, old_row["song_id"]),
+                )
+        if old_action == "block_artist" and new_action != "block_artist":
+            old_artists = _json_list(old_row["artists_json"]) or ([old_row["artist"]] if old_row["artist"] else [])
+            for art in old_artists:
+                norm_art = _norm_key(art)
+                if not norm_art:
+                    continue
+                rem_rows = conn.execute(
+                    "SELECT artist, artists_json FROM rec_feedback WHERE owner = ? AND action = 'block_artist'",
+                    (owner,),
+                ).fetchall()
+                still_blocked = any(
+                    norm_art in {_norm_key(a) for a in (_json_list(r["artists_json"]) or ([r["artist"]] if r["artist"] else []))}
+                    for r in rem_rows
+                )
+                if not still_blocked:
+                    conn.execute(
+                        "DELETE FROM rec_blocks WHERE owner = ? AND kind = 'artist' AND value = ?",
+                        (owner, norm_art),
+                    )
+
     def _rebuild_bandit_conn(self, conn, owner, *, now=None):
         """Deterministically recompute rec_bandit and feedback-driven impression states from rec_feedback."""
         owner = str(owner)
         conn.execute("DELETE FROM rec_bandit WHERE owner = ?", (owner,))
         conn.execute(
-            "UPDATE rec_impressions SET converted = 0 WHERE owner = ? AND converted IN (1, -1)",
+            "UPDATE rec_impressions SET converted = 0 WHERE owner = ? AND converted IN (1, -1, 2)",
             (owner,),
         )
         imp_meta = {}
@@ -1036,7 +1179,14 @@ class MusicState:
                     conn.execute("DELETE FROM rec_bandit WHERE owner = ? AND dimension = 'artist' AND key = ?",
                                  (owner, _norm_key(artist)))
                 continue
-            if action in ("delivered", "impression", "audition"):
+            if action == "audition":
+                if song_key is not None:
+                    conn.execute(
+                        "UPDATE rec_impressions SET converted = 2 WHERE owner = ? AND song_id = ? AND converted = 0",
+                        (owner, song_key),
+                    )
+                continue
+            if action in ("delivered", "impression"):
                 continue
             weight = float(row["weight"] or 0.0)
             if not weight:
@@ -1091,7 +1241,7 @@ class MusicState:
         return replayed
 
     def rebuild_bandit(self, owner, *, now=None):
-        with self.connect(create=False) as conn:
+        with self.connect(create=False, immediate=True) as conn:
             if conn is None:
                 return 0
             return self._rebuild_bandit_conn(conn, owner, now=now)
@@ -1099,7 +1249,7 @@ class MusicState:
     def purge_legacy_playlist_removals(self, owner, *, now=None):
         """Remove legacy playlist-rotation dislike artifacts and rebuild bandit cleanly."""
         owner = str(owner)
-        with self.connect(create=False) as conn:
+        with self.connect(create=False, immediate=True) as conn:
             if conn is None:
                 return {"purged": 0, "rebuilt_events": 0}
             cur = conn.execute(
@@ -1197,7 +1347,7 @@ class MusicState:
             return
         owner = str(owner)
         now = float(time.time() if now is None else now)
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             for item in items:
                 self._upsert_impression_conn(
                     conn, owner, item, now=now, dedupe_window=dedupe_window,
@@ -1211,7 +1361,7 @@ class MusicState:
             return
         owner = str(owner)
         now = float(time.time() if now is None else now)
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             for category in norm_cats:
                 conn.execute("""
                     INSERT INTO rec_category_cooldown (owner, category, last_explored_at, explore_count)
@@ -1243,7 +1393,7 @@ class MusicState:
         strong_set = {str(sid) for sid in strong_positive_ids or ()}
         audition_set = {str(sid) for sid in auditioned_ids or ()} - strong_set
         converted, skipped, audited, ignored = [], [], [], []
-        with self.connect(create=False) as conn:
+        with self.connect(create=False, immediate=True) as conn:
             if conn is None:
                 return {"converted_songs": [], "skipped_songs": [], "audited_songs": [], "ignored_songs": []}
             pending = conn.execute(
@@ -1253,23 +1403,39 @@ class MusicState:
             ).fetchall()
             if not pending:
                 return {"converted_songs": [], "skipped_songs": [], "audited_songs": [], "ignored_songs": []}
-            listening_rows = conn.execute(
-                "SELECT song_id, MAX(seconds) AS max_sec, MAX(started_at) AS last_at, COUNT(*) AS plays "
-                "FROM listening WHERE owner = ? GROUP BY song_id",
-                (owner,),
-            ).fetchall()
-            local_by_song = {
-                row["song_id"]: (row["max_sec"], row["last_at"], row["plays"]) for row in listening_rows
+            explicit_rated = {
+                r["song_id"] for r in conn.execute(
+                    "SELECT DISTINCT song_id FROM rec_feedback "
+                    "WHERE owner = ? AND origin = 'explicit' AND song_id IS NOT NULL "
+                    "AND action NOT IN ('unblock', 'delivered', 'impression', 'audition')",
+                    (owner,),
+                ).fetchall()
             }
+            listening_by_song = {}
+            for lr in conn.execute(
+                "SELECT song_id, started_at, seconds FROM listening WHERE owner = ?",
+                (owner,),
+            ).fetchall():
+                listening_by_song.setdefault(lr["song_id"], []).append((float(lr["started_at"]), float(lr["seconds"])))
+            inserted_implicit = False
             for row in pending:
                 sid = row["song_id"]
                 prev_state = int(row["converted"] or 0)
-                local = local_by_song.get(sid)
-                local_repeat = bool(local and local[1] >= row["last_shown_at"] - 60 and local[2] >= 2)
-                local_complete = bool(local and local[1] >= row["last_shown_at"] - 60 and local[0] >= 90 and not local_repeat)
+                shown_cutoff = float(row["last_shown_at"]) - 60.0
+                post_plays = [
+                    (ts, sec) for ts, sec in listening_by_song.get(sid, ())
+                    if ts >= shown_cutoff
+                ]
+                qualifying_repeats = sum(1 for _, sec in post_plays if sec >= 60.0)
+                max_post_sec = max((sec for _, sec in post_plays), default=0.0)
+                last_post_at = max((ts for ts, _ in post_plays), default=0.0)
+                local_repeat = qualifying_repeats >= 2
+                local_complete = max_post_sec >= 90.0 and not local_repeat
                 short_skip = bool(
-                    local and 0 < local[0] < 20 and local[1] >= row["last_shown_at"] - 60
-                    and (now - local[1]) >= 60 and sid not in strong_set
+                    post_plays and 0.0 < max_post_sec < 20.0
+                    and (now - last_post_at) >= 60.0
+                    and sid not in strong_set
+                    and sid not in explicit_rated
                 )
                 if sid in strong_set or local_repeat or local_complete:
                     artists = _json_list(row["artists"])
@@ -1322,6 +1488,7 @@ class MusicState:
                         req_id, linked_imp, sources[0] if sources else None, ev_origin,
                     ))
                     converted.append(int(sid))
+                    inserted_implicit = True
                 elif short_skip:
                     artists = _json_list(row["artists"])
                     styles = _json_list(row["styles"])
@@ -1367,6 +1534,7 @@ class MusicState:
                         req_id, linked_imp, sources[0] if sources else None,
                     ))
                     skipped.append(int(sid))
+                    inserted_implicit = True
                 elif prev_state == 0 and sid in audition_set:
                     conn.execute(
                         "UPDATE rec_impressions SET converted = 2 WHERE owner = ? AND song_id = ?",
@@ -1376,6 +1544,12 @@ class MusicState:
                         conn, owner, stage="played", now=now, song_id=sid,
                     )
                     audited.append(int(sid))
+            if inserted_implicit:
+                conn.execute("""
+                    DELETE FROM rec_feedback WHERE owner = ? AND id NOT IN (
+                        SELECT id FROM rec_feedback WHERE owner = ? ORDER BY created_at DESC, id DESC LIMIT ?
+                    )
+                """, (owner, owner, _MAX_FEEDBACK_ROWS))
         return {
             "converted_songs": converted,
             "skipped_songs": skipped,
@@ -1489,7 +1663,7 @@ class MusicState:
             "pairwise_auc": auc,
         }
 
-    def recommendation_memory(self, owner, *, now=None, recent_limit=10):
+    def recommendation_memory(self, owner, *, now=None, recent_limit=10, include_quality_metrics=True):
         owner = str(owner)
         now = float(time.time() if now is None else now)
         empty = {
@@ -1593,7 +1767,7 @@ class MusicState:
 
             stats_row = conn.execute(
                 "SELECT COUNT(*) AS total, "
-                "SUM(CASE WHEN origin = 'explicit' THEN 1 ELSE 0 END) AS exp, "
+                "SUM(CASE WHEN origin = 'explicit' AND action NOT IN ('unblock', 'delivered', 'impression', 'audition') THEN 1 ELSE 0 END) AS exp, "
                 "SUM(CASE WHEN origin != 'explicit' THEN 1 ELSE 0 END) AS imp, "
                 "SUM(CASE WHEN weight > 0 THEN 1 ELSE 0 END) AS pos, "
                 "SUM(CASE WHEN weight < 0 THEN 1 ELSE 0 END) AS neg, "
@@ -1603,17 +1777,29 @@ class MusicState:
                 (owner,),
             ).fetchone()
 
-            all_fb_chron = conn.execute("""
-                SELECT created_at, action, song_id, artist, style, mood, language, decade, source,
-                       weight, reason_tags, scope, origin,
-                       artists_json, styles_json, moods_json, sources_json
-                FROM rec_feedback WHERE owner = ? ORDER BY created_at ASC, id ASC
-            """, (owner,)).fetchall()
-            offline_eval = self._prequential_offline_eval(all_fb_chron)
+            if include_quality_metrics:
+                all_fb_chron = conn.execute("""
+                    SELECT created_at, action, song_id, artist, style, mood, language, decade, source,
+                           weight, reason_tags, scope, origin,
+                           artists_json, styles_json, moods_json, sources_json
+                    FROM rec_feedback WHERE owner = ? ORDER BY created_at ASC, id ASC
+                """, (owner,)).fetchall()
+                offline_eval = self._prequential_offline_eval(all_fb_chron)
+                fb_for_ids = reversed(all_fb_chron)
+            else:
+                offline_eval = {
+                    "evaluated_positive": 0, "evaluated_negative": 0,
+                    "mean_positive_score": None, "mean_negative_score": None, "pairwise_auc": None,
+                }
+                fb_for_ids = conn.execute("""
+                    SELECT song_id, weight, origin FROM rec_feedback
+                    WHERE owner = ? AND origin = 'explicit' AND song_id IS NOT NULL
+                    ORDER BY created_at DESC, id DESC LIMIT 200
+                """, (owner,)).fetchall()
 
             pos_ids, neg_ids = [], []
             seen_pos, seen_neg = set(), set()
-            for row in reversed(all_fb_chron):
+            for row in fb_for_ids:
                 if row["origin"] != "explicit" or not row["song_id"]:
                     continue
                 try:
@@ -1703,7 +1889,7 @@ class MusicState:
         """Persist a full recommendation batch and per-item exposure lifecycle events."""
         owner = str(owner)
         now = float(time.time() if now is None else now)
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             conn.execute("""
                 INSERT OR REPLACE INTO rec_batches
                     (request_id, owner, batch_id, created_at, algorithm_version, mode,
@@ -1753,11 +1939,11 @@ class MusicState:
         """Correct or delete a historical feedback record and deterministically rebuild bandit state."""
         owner = str(owner)
         now = float(time.time() if now is None else now)
-        with self.connect(create=False) as conn:
+        with self.connect(create=False, immediate=True) as conn:
             if conn is None:
                 raise ValueError(f"Feedback {feedback_id} not found")
             row = conn.execute(
-                "SELECT id, action, rating, scope, weight, reason_tags, note, song_id "
+                "SELECT id, action, rating, scope, weight, reason_tags, note, song_id, artist, artists_json "
                 "FROM rec_feedback WHERE owner = ? AND id = ?",
                 (owner, int(feedback_id)),
             ).fetchone()
@@ -1765,6 +1951,7 @@ class MusicState:
                 raise ValueError(f"Feedback {feedback_id} not found")
             if delete:
                 conn.execute("DELETE FROM rec_feedback WHERE owner = ? AND id = ?", (owner, int(feedback_id)))
+                self._sync_block_removal_conn(conn, owner, row, new_action=None)
                 rebuilt = self._rebuild_bandit_conn(conn, owner, now=now)
                 return {"status": "deleted", "feedback_id": int(feedback_id), "rebuilt_events": rebuilt}
             new_action = action if action is not None else row["action"]
@@ -1772,7 +1959,7 @@ class MusicState:
                 raise ValueError(f"Unsupported feedback action: {new_action}")
             new_rating = rating if rating is not None else row["rating"]
             new_scope = scope if scope in _SCOPE_MULTIPLIERS else (row["scope"] or "full")
-            new_weight = float(FEEDBACK_WEIGHTS[new_action])
+            new_weight = float(FEEDBACK_WEIGHTS[new_action]) if action is not None else float(row["weight"] or 0.0)
             new_tags = _norm_list(reason_tags)[:8] if reason_tags is not None else _json_list(row["reason_tags"])
             new_note = note.strip()[:300] if isinstance(note, str) and note.strip() else row["note"]
             conn.execute("""
@@ -1783,6 +1970,24 @@ class MusicState:
                 json.dumps(new_tags, ensure_ascii=False) if new_tags else None,
                 new_note, owner, int(feedback_id),
             ))
+            self._sync_block_removal_conn(conn, owner, row, new_action=new_action)
+            if new_action == "block_song" and row["song_id"]:
+                conn.execute("""
+                    INSERT INTO rec_blocks (owner, kind, value, created_at, note)
+                    VALUES (?, 'song', ?, ?, ?)
+                    ON CONFLICT (owner, kind, value)
+                    DO UPDATE SET created_at = excluded.created_at, note = COALESCE(excluded.note, rec_blocks.note)
+                """, (owner, row["song_id"], now, new_note))
+            elif new_action == "block_artist":
+                for art in (_json_list(row["artists_json"]) or ([row["artist"]] if row["artist"] else [])):
+                    norm_art = _norm_key(art)
+                    if norm_art:
+                        conn.execute("""
+                            INSERT INTO rec_blocks (owner, kind, value, created_at, note)
+                            VALUES (?, 'artist', ?, ?, ?)
+                            ON CONFLICT (owner, kind, value)
+                            DO UPDATE SET created_at = excluded.created_at, note = COALESCE(excluded.note, rec_blocks.note)
+                        """, (owner, norm_art, now, new_note))
             rebuilt = self._rebuild_bandit_conn(conn, owner, now=now)
             return {
                 "status": "corrected",
@@ -1946,7 +2151,8 @@ class MusicState:
             if unrated_only:
                 e_clauses.append(
                     "NOT EXISTS (SELECT 1 FROM rec_feedback f WHERE f.owner = e.owner "
-                    "AND (f.impression_id = e.impression_id OR (f.song_id = e.song_id AND f.created_at >= e.created_at - 60)))"
+                    "AND f.action NOT IN ('unblock', 'delivered', 'impression', 'audition') "
+                    "AND (f.impression_id = e.impression_id OR (f.impression_id IS NULL AND f.song_id = e.song_id AND f.created_at >= e.created_at - 60)))"
                 )
 
             where_sql = " AND ".join(e_clauses)
@@ -1964,15 +2170,44 @@ class MusicState:
                 [*e_args, limit, offset],
             ).fetchall()
 
+            page_imp_ids = list({r["impression_id"] for r in rows if r["impression_id"]})
+            page_song_ids = list({r["song_id"] for r in rows if r["song_id"]})
+            fb_by_imp, fb_by_song = {}, {}
+            if page_imp_ids or page_song_ids:
+                fb_conds, fb_params = [], [owner]
+                if page_imp_ids:
+                    fb_conds.append(f"impression_id IN ({','.join('?' for _ in page_imp_ids)})")
+                    fb_params.extend(page_imp_ids)
+                if page_song_ids:
+                    fb_conds.append(f"song_id IN ({','.join('?' for _ in page_song_ids)})")
+                    fb_params.extend(page_song_ids)
+                for fr in conn.execute(
+                    f"SELECT id, action, rating, origin, event_origin, created_at, song_id, impression_id "
+                    f"FROM rec_feedback WHERE owner = ? AND ({' OR '.join(fb_conds)}) "
+                    f"ORDER BY created_at DESC, id DESC",
+                    fb_params,
+                ).fetchall():
+                    if fr["impression_id"]:
+                        fb_by_imp.setdefault(fr["impression_id"], []).append(fr)
+                    if fr["song_id"]:
+                        fb_by_song.setdefault(fr["song_id"], []).append(fr)
+
             exposures = []
             for r in rows:
                 sid_str = r["song_id"]
-                fb_rows = conn.execute(
-                    "SELECT id, action, rating, origin, event_origin, created_at FROM rec_feedback "
-                    "WHERE owner = ? AND (impression_id = ? OR (song_id = ? AND created_at >= ?)) "
-                    "ORDER BY created_at DESC, id DESC LIMIT 5",
-                    (owner, r["impression_id"], sid_str, float(r["created_at"]) - 60.0),
-                ).fetchall()
+                ev_ts = float(r["created_at"]) - 60.0
+                seen_fb = set()
+                fb_rows = []
+                for fr in fb_by_imp.get(r["impression_id"], ()):
+                    if fr["id"] not in seen_fb:
+                        seen_fb.add(fr["id"])
+                        fb_rows.append(fr)
+                for fr in fb_by_song.get(sid_str, ()):
+                    if fr["id"] not in seen_fb and float(fr["created_at"]) >= ev_ts:
+                        if fr["impression_id"] is None or fr["impression_id"] == r["impression_id"]:
+                            seen_fb.add(fr["id"])
+                            fb_rows.append(fr)
+                fb_rows = fb_rows[:5]
                 actions = [fr["action"] for fr in fb_rows]
                 exposures.append({
                     "impression_id": r["impression_id"],
@@ -2152,7 +2387,7 @@ class MusicState:
             return 0
         now = float(time.time() if now is None else now)
         count = 0
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             for ent in entities:
                 sid = ent.get("id") if ent.get("id") is not None else ent.get("song_id")
                 if sid is None:
@@ -2261,7 +2496,7 @@ class MusicState:
             return 0
         owner = str(owner)
         now = float(time.time() if now is None else now)
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             for s in sessions:
                 conn.execute("""
                     INSERT INTO listening_sessions
@@ -2352,20 +2587,35 @@ class MusicState:
         """Persist a real experimental arm output (v3_raw, v4_raw, llm_reranked, llm_curated)."""
         owner = str(owner)
         now = float(time.time() if now is None else now)
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             conn.execute("""
-                INSERT OR REPLACE INTO rec_experiment_arms
-                    (arm_id, owner, request_id, batch_id, arm_type, source_agent,
+                INSERT INTO rec_experiment_arms
+                    (owner, arm_id, request_id, batch_id, arm_type, source_agent,
                      candidate_pool_ids_json, final_song_ids_json, rejected_json, rationale_json, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (owner, arm_id) DO UPDATE SET
+                    request_id = excluded.request_id,
+                    batch_id = excluded.batch_id,
+                    arm_type = excluded.arm_type,
+                    source_agent = excluded.source_agent,
+                    candidate_pool_ids_json = excluded.candidate_pool_ids_json,
+                    final_song_ids_json = excluded.final_song_ids_json,
+                    rejected_json = excluded.rejected_json,
+                    rationale_json = excluded.rationale_json,
+                    created_at = excluded.created_at
             """, (
-                str(arm_id), owner, request_id, batch_id, str(arm_type), source_agent,
+                owner, str(arm_id), request_id, batch_id, str(arm_type), source_agent,
                 json.dumps([int(x) for x in (candidate_pool_ids or ())]),
                 json.dumps([int(x) for x in (final_song_ids or ())]),
                 json.dumps(list(rejected or ()), ensure_ascii=False),
                 json.dumps(rationale or {}, ensure_ascii=False),
                 now,
             ))
+            conn.execute("""
+                DELETE FROM rec_experiment_arms WHERE owner = ? AND arm_id NOT IN (
+                    SELECT arm_id FROM rec_experiment_arms WHERE owner = ? ORDER BY created_at DESC LIMIT 500
+                )
+            """, (owner, owner))
 
     def list_experiment_arms(self, owner, *, request_id=None, batch_id=None, limit=50):
         owner = str(owner)

@@ -4,7 +4,8 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 4.x     | :white_check_mark: |
+| 5.x     | :white_check_mark: |
+| 4.x     | :x:                |
 | 3.x     | :x:                |
 | 2.x     | :x:                |
 | 1.x     | :x:                |
@@ -29,6 +30,9 @@ If you discover a security vulnerability, please report it responsibly:
   access, subject to `MCP_READ_ONLY`.
 - OAuth 2.1 access tokens carry `netease.read` and optionally `netease.write`.
   Write tools are hidden from read-only token holders and rejected at call time.
+  `recommend_music` and `run_music_workflow` remain callable under `netease.read`,
+  but skip all SQLite exposure/impression/implicit-feedback writes when write
+  permission is absent or `MCP_READ_ONLY=true`.
 - Playlist rename/delete/dedupe/move/sort/merge and private-message sending are
   write tools. `delete_playlist` advertises a destructive tool hint, verifies
   playlist ownership, and returns a preview until a caller supplies
@@ -59,11 +63,13 @@ If you discover a security vulnerability, please report it responsibly:
   self-reported and is labelled as such.
 - OAuth and stream tokens are signed with `MCP_OAUTH_SIGNING_KEY` (or
   `MCP_AUTH_TOKEN`). Use a long random value; rotating it revokes every token.
-- Refresh tokens rotate on every use, and a reused refresh token is rejected
-  (the used-token list is in memory).
+- Refresh tokens rotate on every use, are rate-limited per client, and a reused
+  refresh token is rejected (used-code and used-token caches are bounded in memory).
 - Behind a reverse proxy, set `MCP_TRUST_PROXY=true` so the `/authorize` limiter
-  sees the real client IP. Only the rightmost `X-Forwarded-For` entry (written
-  by the nearest trusted proxy) is used; the caller-controlled prefix is ignored.
+  sees the real client IP. All `X-Forwarded-For` header lines are flattened and
+  only the rightmost entry (written by the nearest trusted proxy) is used; the
+  caller-controlled prefix is ignored. Loopback bindings also validate the `Host`
+  header against DNS rebinding.
 
 ### Cookie Handling
 
@@ -73,11 +79,13 @@ If you discover a security vulnerability, please report it responsibly:
   passwords.
 - Cookies are only sent to `https://music.163.com` and its `*.music.163.com`
   subdomains; redirects to any other origin or scheme are refused.
-- `/login` (web QR login and cookie refresh) is disabled unless
-  `MCP_OAUTH_PASSWORD` or `MCP_AUTH_TOKEN` is configured. It shares the
-  atomic per-IP/global password rate limiter, issues a short-lived (10 min)
-  HMAC-signed `HttpOnly; SameSite=Strict; Path=/login` cookie (`Secure` on
-  HTTPS), enforces `X-CSRF-Token`, strict same-origin (`MCP_PUBLIC_URL` /
+- `/login` (web QR login and cookie refresh) is disabled in `MCP_READ_ONLY=true`
+  mode and unless `MCP_OAUTH_PASSWORD` or `MCP_AUTH_TOKEN` is configured. It
+  shares the atomic per-IP/global password rate limiter, issues a short-lived
+  (10 min) HMAC-signed `HttpOnly; SameSite=Strict; Path=/login` cookie (`Secure`
+  on HTTPS, including proxied `X-Forwarded-Proto: https`) signed with a
+  per-process random key and verified against an active server-side session
+  allowlist, enforces `X-CSRF-Token`, strict same-origin (`MCP_PUBLIC_URL` /
   `Host`), and `Sec-Fetch-Site` checks on all state-changing routes (never
   delegating to `MCP_ALLOWED_ORIGINS`), binds QR sessions to the admin session,
   isolates QR handshake requests from the active account cookie, revokes the
@@ -93,9 +101,13 @@ If you discover a security vulnerability, please report it responsibly:
   that song ID and audio level. It does not accept a URL from the caller, so it
   cannot be used as an open proxy or SSRF primitive.
 - Upstream media URLs must be plain HTTP/HTTPS URLs with a public hostname;
-  literal loopback, private, link-local and other non-global IP addresses are
-  rejected before the proxy connects or follows a redirect. A test-only
-  `MCP_ALLOW_PRIVATE_MEDIA=true` switch exists for local upstream fixtures.
+  literal or alternate-encoding IPv4/IPv6 loopback, private, link-local,
+  single-label, and internal-suffix hosts are rejected locally, and DNS answers
+  are validated against non-global IPs before the proxy connects or follows a
+  redirect. Responses are restricted to audio/octet-stream MIME types with
+  `Content-Security-Policy: default-src 'none'; sandbox` and CR/LF header
+  sanitization. A test-only `MCP_ALLOW_PRIVATE_MEDIA=true` switch exists for
+  local upstream fixtures.
 - Stream tokens are bearer capabilities: anyone with the URL can fetch that
   song's audio until the token expires. Treat player links as private.
 - The proxy forwards a single `Range` header to NetEase's CDN, ignores

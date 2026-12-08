@@ -71,6 +71,28 @@ _INSTRUMENT_KEYWORDS = (
     ("民乐", ("古筝", "二胡", "笛子", "琵琶", "古风")),
 )
 _VOCAL_LANGUAGES = frozenset({"华语", "国语", "中文", "粤语", "英语", "日语", "韩语", "法语", "西班牙语", "葡萄牙语", "德语", "俄语", "泰语", "意大利语"})
+_CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_ASCII_WORD_RE = re.compile(r"^[a-z0-9&+\-]+$")
+_HINT_PATTERNS = {}
+
+
+def _sanitize_str(text, *, max_len=160):
+    if not isinstance(text, str):
+        return ""
+    cleaned = " ".join(_CTRL_WS_RE.sub(" ", text).split())
+    return cleaned[:max_len]
+
+
+def _match_hint(haystack, token):
+    if not token:
+        return False
+    if _ASCII_WORD_RE.fullmatch(token):
+        pat = _HINT_PATTERNS.get(token)
+        if pat is None:
+            pat = re.compile(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", re.IGNORECASE)
+            _HINT_PATTERNS[token] = pat
+        return bool(pat.search(haystack))
+    return token in haystack
 
 
 def strip_accents(text):
@@ -135,8 +157,8 @@ def extract_aliases(song):
         if isinstance(vals, list):
             for item in vals:
                 if isinstance(item, str) and item.strip():
-                    clean = " ".join(item.strip().split())
-                    if clean.casefold() not in seen:
+                    clean = _sanitize_str(item, max_len=120)
+                    if clean and clean.casefold() not in seen:
                         seen.add(clean.casefold())
                         out.append(clean)
     return out[:6]
@@ -146,11 +168,17 @@ def build_song_identity(core, song, *, song_id=None, stored_entity=None, version
     """Build unified song entity payload with honest ISRC/alias/version fields."""
     sid = song_id if song_id is not None else core._positive_int((song or {}).get("id"))
     summary = dict(core._song_summary(song or {}), id=sid)
-    artist_list = core._song_artist_names(song or {})
+    artist_list = [
+        clean for raw in core._song_artist_names(song or {})
+        if (clean := _sanitize_str(raw, max_len=80))
+    ]
     if not artist_list and stored_entity and stored_entity.get("artist"):
-        artist_list = [a.strip() for a in str(stored_entity["artist"]).split(",") if a.strip()]
-    title = summary.get("name") or (stored_entity.get("title") if stored_entity else "?") or "?"
-    album = summary.get("album") or (stored_entity.get("album") if stored_entity else "?") or "?"
+        artist_list = [
+            clean for a in str(stored_entity["artist"]).split(",")
+            if (clean := _sanitize_str(a, max_len=80))
+        ]
+    title = _sanitize_str(summary.get("name") or (stored_entity.get("title") if stored_entity else "?") or "?", max_len=160) or "?"
+    album = _sanitize_str(summary.get("album") or (stored_entity.get("album") if stored_entity else "?") or "?", max_len=160) or "?"
     duration_ms = (song or {}).get("dt") or (song or {}).get("duration")
     try:
         duration_ms = int(duration_ms) if duration_ms is not None else None
@@ -166,8 +194,9 @@ def build_song_identity(core, song, *, song_id=None, stored_entity=None, version
     aliases = extract_aliases(song)
     if stored_entity and stored_entity.get("aliases"):
         for a in stored_entity["aliases"]:
-            if a.casefold() not in {x.casefold() for x in aliases}:
-                aliases.append(a)
+            clean_a = _sanitize_str(a, max_len=120)
+            if clean_a and clean_a.casefold() not in {x.casefold() for x in aliases}:
+                aliases.append(clean_a)
     origin_cover = (song or {}).get("originCoverType")
     origin_simple = (song or {}).get("originSongSimpleData")
     origin_song_id = core._positive_int(origin_simple.get("songId")) if isinstance(origin_simple, dict) else None
@@ -178,7 +207,7 @@ def build_song_identity(core, song, *, song_id=None, stored_entity=None, version
         "id": sid,
         "canonical_id": canon_id,
         "title": title,
-        "artist": ", ".join(artist_list) if artist_list else (summary.get("artists") or "?"),
+        "artist": ", ".join(artist_list) if artist_list else (_sanitize_str(summary.get("artists") or "?", max_len=160) or "?"),
         "artists": artist_list,
         "album": album,
         "duration_ms": duration_ms,
@@ -283,8 +312,8 @@ def extract_music_features(meta, song=None, *, now=None):
 
     # Acousticness (only inferred if explicit acoustic vs electronic style/tag hints exist; else None!)
     haystack_text = " ".join((*styles, *tags, title)).casefold()
-    ac_hit = any(h in haystack_text for h in _ACOUSTIC_HINTS)
-    el_hit = any(h in haystack_text for h in _ELECTRONIC_HINTS)
+    ac_hit = any(_match_hint(haystack_text, h) for h in _ACOUSTIC_HINTS)
+    el_hit = any(_match_hint(haystack_text, h) for h in _ELECTRONIC_HINTS)
     acoustic_field = None
     if ac_hit and not el_hit:
         acoustic_field = _provenance_field(0.75, "inferred_from_tags", 0.38, ts)
@@ -294,7 +323,7 @@ def extract_music_features(meta, song=None, *, now=None):
         acoustic_field = _provenance_field(0.45, "inferred_from_tags", 0.28, ts)
 
     # Danceability (only inferred when groove style or dance-band BPM signal exists; else None!)
-    dance_style_hit = any(d in haystack_text for d in _DANCE_STYLES)
+    dance_style_hit = any(_match_hint(haystack_text, d) for d in _DANCE_STYLES)
     dance_field = None
     if dance_style_hit or (bpm is not None and 94 <= bpm <= 132):
         score_d = 0.68 if (dance_style_hit and bpm is not None and 94 <= bpm <= 132) else (0.58 if dance_style_hit else 0.52)
@@ -308,7 +337,7 @@ def extract_music_features(meta, song=None, *, now=None):
         )
 
     # Instrumentation hints (only if explicit instrument keywords exist)
-    instruments = [label for label, kws in _INSTRUMENT_KEYWORDS if any(kw in haystack_text for kw in kws)]
+    instruments = [label for label, kws in _INSTRUMENT_KEYWORDS if any(_match_hint(haystack_text, kw) for kw in kws)]
     instrumentation_field = _provenance_field(instruments, "inferred_from_metadata", 0.42, ts) if instruments else None
 
     return {
@@ -751,12 +780,17 @@ def analyze_listening_sessions(raw_events, metadata_by_id, *, gap_seconds=1800.0
         return []
     valid.sort(key=lambda e: (float(e["event_timestamp"]), int(e["song_id"])))
 
-    # Deduplicate overlapping measured + snapshot events for the same song within 90s (prefer measured!).
+    # Deduplicate overlapping measured + snapshot events from different sources for the same song within 90s (prefer measured!).
+    # Preserve consecutive same-source events (e.g., a 10s local skip followed by a 180s local replay).
     merged = []
     for ev in valid:
         if merged:
             prev = merged[-1]
-            if prev["song_id"] == ev["song_id"] and abs(ev["event_timestamp"] - prev["event_timestamp"]) <= 90.0:
+            if (
+                prev["song_id"] == ev["song_id"]
+                and prev.get("source") != ev.get("source")
+                and abs(ev["event_timestamp"] - prev["event_timestamp"]) <= 90.0
+            ):
                 if prev.get("actual_play_duration_sec") is None and ev.get("actual_play_duration_sec") is not None:
                     merged[-1] = ev
                 continue
@@ -778,7 +812,7 @@ def analyze_listening_sessions(raw_events, metadata_by_id, *, gap_seconds=1800.0
         start_ts = float(grp[0]["event_timestamp"])
         end_ts = float(grp[-1]["event_timestamp"])
         sess_hash = hashlib.sha256(
-            f"{owner_prefix}{int(start_ts)}:{len(grp)}:{grp[0]['song_id']}".encode("utf-8")
+            f"{owner_prefix}{int(start_ts)}:{grp[0]['song_id']}".encode("utf-8")
         ).hexdigest()[:12]
         session_id = f"sess_{sess_hash}"
 
