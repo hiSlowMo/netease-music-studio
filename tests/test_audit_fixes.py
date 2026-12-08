@@ -541,14 +541,19 @@ class TogetherSketchAndAnnotationsAuditTest(unittest.TestCase):
         import sketch
         core = load_server()
         core.netease_weapi = lambda path, data: {"code": 200, "data": [{"url": None}]}
-        sketch.STATE.update(core=core, np=object(), miniaudio=object())
+        original = dict(sketch.STATE)
         spawned = []
         orig_thread = threading.Thread
         def spy_thread(*a, **kw):
             spawned.append(True)
             return orig_thread(*a, **kw)
-        with patch.object(sketch.threading, "Thread", side_effect=spy_thread):
-            res = sketch.song_sketch({"song_id": 12345})
+        try:
+            sketch.STATE.update(core=core, np=None, miniaudio=object())
+            with patch.object(sketch.threading, "Thread", side_effect=spy_thread):
+                res = sketch.song_sketch({"song_id": 12345})
+        finally:
+            sketch.STATE.clear()
+            sketch.STATE.update(original)
         self.assertIn("error", res)
         self.assertEqual(spawned, [])
 

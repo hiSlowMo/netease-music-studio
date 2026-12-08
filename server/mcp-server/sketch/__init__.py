@@ -71,7 +71,6 @@ def _title(core, song_id):
 
 def song_sketch(params):
     core, np, miniaudio = STATE['core'], STATE['np'], STATE['miniaudio']
-    from .analysis import SAMPLE_RATE, analyse, describe
     raw_song_id = params.get('song_id')
     if raw_song_id in (None, ''):
         return {"error": "song_id required"}
@@ -84,6 +83,7 @@ def song_sketch(params):
         url, trial = _audio_url(core, song_id)
         if not url:
             return {"error": "拿不到这首歌的音频（可能需要会员、已下架或地区限制）", "song_id": song_id}
+        from .analysis import SAMPLE_RATE, analyse, describe
         # title and NetEase's notes are fetched while the audio downloads
         side = {}
         helper = threading.Thread(target=lambda: side.update(song=_title(core, song_id), notes=_netease_notes(core, song_id)),
