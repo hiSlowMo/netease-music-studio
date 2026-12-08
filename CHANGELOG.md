@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.2.0] - 2026-12-08
+
+### Fixed
+- **Hard Per-Artist Diversity Cap in `_mmr_rerank()` (`adaptive-mmr-bandit-v4.1`)**: Enforced a strict per-artist cap for non-focus artists inside `_mmr_rerank()` — preferring distinct artists (`<= 1` track per artist) first and falling back to a hard ceiling of `<= 2` only when no fresh artist exists in the slot pool — preventing a single high-scoring adjacent band (e.g. `Japanese Football` in a Midwest Emo batch) from taking 3+ slots in a 10-song recommendation list while keeping explicit `focus_artists` uncapped.
+- **Explicit-Seed Context Isolation & Seed-Aware Wildcard Rotation**: When `seed_song_id`/`seed_song_ids` drives a recommendation (`seed_focused=True`), purely global background-feed tracks (`daily`/`private_radar`/`personal_fm`) with no artist or style overlap with the explicit seeds are now demoted (`seed_context_mismatch_demoted`) and excluded from main slots whenever seed-anchored tracks are available — stopping unrelated global hits from leaking across distinct seed contexts (e.g. a quiet Mandopop ballad appearing in a Midwest Emo seed batch). Exploration category selection and MMR tie-breaking now incorporate a deterministic `context_key` derived from the explicit seeds so distinct seed contexts rotate onto different wildcard categories even on the same day.
+
+### Added
+- **Stateless Cross-Round Deduplication (`exclude_song_ids`)**: Exposed `exclude_song_ids` (up to 100 song IDs) on `recommend_music` and `discover` workflows so callers running `track_impressions=false` multi-round tests or iterative curation can explicitly exclude previously shown tracks.
+- **Caller-Visible Server & Algorithm Versioning**: Bumped algorithm to `adaptive-mmr-bandit-v4.1` and included `"server_version": "5.2.0"` directly in `recommend_music`, `get_taste_memory`, `get_recommendation_history`, `get_feedback_history`, and `get_user_taste_profile` responses.
+
 ## [5.1.0] - 2026-12-08
 
 ### Added

@@ -76,7 +76,7 @@ from recommender import (
 )
 from together.lyrics import lines_at, timed_lines
 
-VERSION = "5.1.0"
+VERSION = "5.2.0"
 
 # --- .env loading ---
 _DOTENV_PATH = None
@@ -2980,8 +2980,9 @@ def post_comment(params):
 _WORKFLOW_FIELDS = {
     "discover": {
         "limit", "mode", "genre", "seed_song_id", "seed_query", "include_heard",
-        "track_impressions", "novelty", "wildcard_slots", "moods", "languages",
-        "decades", "tempo", "focus_artists", "avoid_artists", "source_agent",
+        "track_impressions", "exclude_song_ids", "novelty", "wildcard_slots",
+        "moods", "languages", "decades", "tempo", "focus_artists", "avoid_artists",
+        "source_agent",
     },
     "organize_likes": {"limit", "group_by"},
     "listening_report": {"period", "date", "source", "top"},
@@ -3021,6 +3022,10 @@ def _workflow_options(workflow, options):
             return {"error": "include_heard must be a boolean."}
         if "track_impressions" in options and type(options["track_impressions"]) is not bool:
             return {"error": "track_impressions must be a boolean."}
+        if "exclude_song_ids" in options:
+            ex = options["exclude_song_ids"]
+            if not isinstance(ex, list) or len(ex) > 100 or any(_positive_int(x) is None for x in ex):
+                return {"error": "exclude_song_ids must be an array of up to 100 positive integers."}
         if "novelty" in options and (isinstance(options["novelty"], bool)
                                      or not isinstance(options["novelty"], (int, float))
                                      or not 0.0 <= float(options["novelty"]) <= 1.0):
@@ -3689,6 +3694,7 @@ _WORKFLOW_SCHEMA = {
                     "seed_song_id": _SOCIAL_ID, "seed_query": {"type": "string", "maxLength": 200},
                     "include_heard": {"type": "boolean"},
                     "track_impressions": {"type": "boolean"},
+                    "exclude_song_ids": {"type": "array", "items": {"type": "integer", "minimum": 1}, "maxItems": 100},
                     "source_agent": {"type": "string", "maxLength": 60},
                     "group_by": {"type": "string", "enum": ["style", "artist", "decade"]},
                     "period": {"type": "string", "enum": ["month", "year"]},
@@ -3958,6 +3964,8 @@ TOOLS = [
                                                 "description": "Include prior exposure & feedback history per candidate (default true for standard/verbose)."},
                    "exclude_recent_exposures": {"type": "boolean", "default": False,
                                                 "description": "Hard-exclude songs shown within the last 72h that remain unrated."},
+                   "exclude_song_ids": {"type": "array", "items": {"type": "integer", "minimum": 1}, "maxItems": 100,
+                                        "description": "Explicit song IDs to exclude from this batch (ideal for cross-round deduplication when track_impressions=false)."},
                    "mode": {"type": "string", "enum": ["familiar", "balanced", "explore"], "default": "balanced"},
                    "novelty": {"type": "number", "minimum": 0, "maximum": 1,
                                "description": "0=stay close to familiar taste, 1=maximize discovery & new artists."},

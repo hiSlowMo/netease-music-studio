@@ -37,7 +37,7 @@ from music_state import (
     normalize_agent_name,
 )
 
-ALGORITHM_VERSION = "adaptive-mmr-bandit-v4.0"
+ALGORITHM_VERSION = "adaptive-mmr-bandit-v4.1"
 EVIDENCE_LEVELS = frozenset({"compact", "standard", "verbose"})
 STRATEGY_VARIANTS = frozenset({"mcp_raw", "llm_reranked", "llm_curated"})
 
@@ -453,7 +453,7 @@ def _bandit_channel_multiplier(bandit_sources, source, novelty):
 
 
 def _pick_exploration_genres(profile, bandit_styles, bandit_tags=None, cooldowns=None, *,
-                             count=1, now=None, day_bucket=0):
+                             count=1, now=None, day_bucket=0, context_key=""):
     known = {text.casefold() for text in (*profile.get("styles", {}), *profile.get("tags", {}))}
     for key, metrics in (bandit_styles or {}).items():
         if metrics.get("affinity", 0.0) >= 0.15:
@@ -499,10 +499,11 @@ def _pick_exploration_genres(profile, bandit_styles, bandit_tags=None, cooldowns
             cnt = min(int(cd.get("explore_count", 1)), 6)
             # Strong 3-day cooldown decay + gentle count pressure ensures real rotation across runs.
             base -= 1.60 * math.exp(-age / (3 * 86400.0)) + 0.20 * cnt
-        tie = int.from_bytes(hashlib.sha256(f"{day_bucket}:cat:{genre}".encode("utf-8")).digest()[:4], "big")
-        # Keep deterministic tie jitter small (~0.06) so strong preference/cooldown always wins,
-        # while cold-start categories rotate smoothly across days rather than locking on index 0.
-        jitter = (tie / 0xFFFFFFFF) * 0.06
+        seed_salt = f"{day_bucket}:{context_key}:cat:{genre}" if context_key else f"{day_bucket}:cat:{genre}"
+        tie = int.from_bytes(hashlib.sha256(seed_salt.encode("utf-8")).digest()[:4], "big")
+        # Keep deterministic tie jitter small (~0.06) globally, and wider (~0.24) across distinct seed contexts
+        # so different seed runs rotate exploration categories cleanly while still honoring dislikes and cooldowns.
+        jitter = (tie / 0xFFFFFFFF) * (0.24 if context_key else 0.06)
         return (base + jitter, -idx)
 
     ranked = sorted(enumerate(candidates), key=rank_key, reverse=True)
@@ -519,8 +520,9 @@ def _pick_exploration_genres(profile, bandit_styles, bandit_tags=None, cooldowns
     return picked
 
 
-def _daily_tie_break(song_id, mode, day_bucket):
-    digest = hashlib.sha256(f"{day_bucket}:{mode}:{song_id}".encode("ascii")).digest()
+def _daily_tie_break(song_id, mode, day_bucket, context_key=""):
+    raw = f"{day_bucket}:{context_key}:{mode}:{song_id}" if context_key else f"{day_bucket}:{mode}:{song_id}"
+    digest = hashlib.sha256(raw.encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big")
 
 
@@ -1040,7 +1042,7 @@ def _classify_tier(cand, known_exact, known_families, genre, bandit, *,
 
 
 def _select_balanced_pool(remaining, *, pool_size, selected, mode, genre, focus_artist_keys, day_bucket,
-                          profile_lang_shares=None, wants_instrumental=False):
+                          profile_lang_shares=None, wants_instrumental=False, context_key=""):
     """Build a diverse, source- and style-capped candidate_pool so LLM co-reasoning starts from a balanced plate."""
     if not remaining or pool_size <= 0:
         return []
@@ -1118,7 +1120,7 @@ def _select_balanced_pool(remaining, *, pool_size, selected, mode, genre, focus_
             key=lambda c: (
                 c["score"] - pool_penalty(c),
                 c["score"],
-                _daily_tie_break(c["id"], mode, day_bucket),
+                _daily_tie_break(c["id"], mode, day_bucket, context_key),
             ),
         )
         candidates.remove(best)
@@ -1156,13 +1158,14 @@ def _passes_quality_floor(cand, *, strict=True):
 
 def _mmr_rerank(scored_candidates, *, limit, mode, genre, focus_artist_keys, day_bucket,
                 wildcard_slots=0, novelty=0.45, pool_size=12,
-                profile_lang_shares=None, wants_instrumental=False):
-    """Greedy MMR reranking with quality floor, strict wildcard quota, multi-category wildcards, and balanced pool."""
+                profile_lang_shares=None, wants_instrumental=False,
+                seed_focused=False, context_key=""):
+    """Greedy MMR reranking with quality floor, strict artist cap, seed isolation, and balanced pool."""
     if not scored_candidates:
         return [], [], {"verified": 0, "adjacent": 0, "wildcard": 0, "target_wildcard_slots": wildcard_slots}, 0
     pre_sorted = sorted(
         scored_candidates,
-        key=lambda c: (c["score"], _daily_tie_break(c["id"], mode, day_bucket)),
+        key=lambda c: (c["score"], _daily_tie_break(c["id"], mode, day_bucket, context_key)),
         reverse=True,
     )
     for pre_rank, cand in enumerate(pre_sorted, start=1):
@@ -1273,7 +1276,12 @@ def _mmr_rerank(scored_candidates, *, limit, mode, genre, focus_artist_keys, day
             wild_pool = [c for c in active if c.get("tier") == "wildcard"]
             if not wild_pool and mode == "explore":
                 wild_pool = [c for c in active if discovery_sources.intersection(c["sources"])]
-            pool = wild_pool or active
+            if wild_pool:
+                pool = wild_pool
+            elif seed_focused:
+                pool = [c for c in active if not c.get("_seed_unrelated")] or active
+            else:
+                pool = active
         elif non_wild_active:
             if slot > 0 and slot in adjacent_positions:
                 adj_pool = [c for c in non_wild_active if c.get("tier") == "adjacent"]
@@ -1283,18 +1291,54 @@ def _mmr_rerank(scored_candidates, *, limit, mode, genre, focus_artist_keys, day
         else:
             pool = active
 
+        # Seed-context isolation: when explicit seeds drive the request, prefer seed-anchored or style-aligned
+        # candidates over unrelated global personal feeds (daily/private_radar/personal_fm) whenever available.
+        if seed_focused and not is_wild_slot:
+            seed_rel = [c for c in pool if not c.get("_seed_unrelated")]
+            if seed_rel:
+                pool = seed_rel
+            else:
+                seed_rel_broad = [c for c in non_wild_active if not c.get("_seed_unrelated")]
+                if seed_rel_broad:
+                    pool = seed_rel_broad
+
         # Proportional instrumental cap: do not let instrumental/beat tracks overwhelm vocal listeners.
         if genre is None and not wants_instrumental and lang_counts["纯音乐"] >= inst_cap:
             non_inst = [c for c in pool if _norm_language(c["metadata"].get("language", "")) != "纯音乐"]
             if non_inst:
                 pool = non_inst
 
+        # Strict per-artist diversity cap for non-focus artists:
+        # 1) Keep <= 1 track per non-focus artist whenever another distinct artist exists in the slot pool;
+        # 2) Fall back to <= 2 max only if no fresh artist exists, never letting one non-focus artist take 3+ slots
+        #    while any other artist with < 2 tracks remains available.
+        def _within_artist_cap(cand, cap):
+            pa = cand["artist_list"][0].casefold() if cand["artist_list"] else ""
+            if not pa or pa in focus_artist_keys:
+                return True
+            return artist_counts[pa] < cap
+
+        capped_1 = [c for c in pool if _within_artist_cap(c, 1)]
+        if capped_1:
+            pool = capped_1
+        else:
+            capped_2 = [c for c in pool if _within_artist_cap(c, 2)]
+            if capped_2:
+                pool = capped_2
+            else:
+                broad = active if is_wild_slot else (non_wild_active or active)
+                if seed_focused and not is_wild_slot:
+                    broad = [c for c in broad if not c.get("_seed_unrelated")] or broad
+                broad_cap2 = [c for c in broad if _within_artist_cap(c, 2)]
+                if broad_cap2:
+                    pool = broad_cap2
+
         best = max(
             pool,
             key=lambda c: (
                 c["score"] - diversity_penalty(c, is_wild_slot=is_wild_slot),
                 c["score"],
-                _daily_tie_break(c["id"], mode, day_bucket),
+                _daily_tie_break(c["id"], mode, day_bucket, context_key),
             ),
         )
         pen_applied = round(diversity_penalty(best, is_wild_slot=is_wild_slot), 3)
@@ -1335,6 +1379,7 @@ def _mmr_rerank(scored_candidates, *, limit, mode, genre, focus_artist_keys, day
         remaining, pool_size=pool_size, selected=selected, mode=mode, genre=genre,
         focus_artist_keys=focus_artist_keys, day_bucket=day_bucket,
         profile_lang_shares=lang_shares, wants_instrumental=wants_instrumental,
+        context_key=context_key,
     )
     for pool_idx, item in enumerate(balanced_pool, start=len(selected) + 1):
         item["_rank_after_mmr"] = pool_idx
@@ -1686,6 +1731,19 @@ def recommend_music(core, params, *, similar_only=False, exclude_ids=(), allow_f
                 explicit_seeds.append(sid)
     explicit_seeds = explicit_seeds[:5]
 
+    explicit_exclude_ids = []
+    raw_exclude = params.get("exclude_song_ids")
+    if raw_exclude is not None:
+        if not isinstance(raw_exclude, list) or len(raw_exclude) > 100:
+            return {"error": "exclude_song_ids must be an array of up to 100 positive integers"}
+        for value in raw_exclude:
+            sid = core._positive_int(value)
+            if sid is None:
+                return {"error": "exclude_song_ids must contain only positive integers"}
+            if sid not in explicit_exclude_ids:
+                explicit_exclude_ids.append(sid)
+    merged_exclude_ids = list(dict.fromkeys([*exclude_ids, *explicit_exclude_ids]))
+
     with core._pinned_netease_cookie() as pinned_gen:
         return _recommend_music_pinned(
             core,
@@ -1716,7 +1774,8 @@ def recommend_music(core, params, *, similar_only=False, exclude_ids=(), allow_f
             candidate_pool_size=candidate_pool_size,
             explicit_seeds=explicit_seeds,
             similar_only=similar_only,
-            exclude_ids=exclude_ids,
+            exclude_ids=merged_exclude_ids,
+            explicit_exclude_ids=explicit_exclude_ids,
             allow_feedback_write=allow_feedback_write,
             pinned_gen=pinned_gen,
         )
@@ -1729,7 +1788,7 @@ def _recommend_music_pinned(
     wildcard_slots, genre, inline_feedback, tempo, tempo_range, moods,
     req_styles, languages, decades, focus_artists, avoid_artists,
     llm_candidates, candidate_pool_size, explicit_seeds, similar_only,
-    exclude_ids, allow_feedback_write, pinned_gen,
+    exclude_ids, explicit_exclude_ids=(), allow_feedback_write, pinned_gen,
 ):
     explicit_seed_set = set(explicit_seeds)
     generation = pinned_gen
@@ -1902,6 +1961,7 @@ def _recommend_music_pinned(
     )
     wants_study_bg = any(m in ("学习", "工作") for m in (moods or ())) or (genre in ("学习", "工作"))
     seed_focused = bool(explicit_seeds)
+    seed_context_key = ",".join(str(sid) for sid in sorted(explicit_seeds)) if seed_focused else ""
 
     # 1b. Build stratified 4-layer user taste profile (up to ~30 diverse tracks across explicit/recent/liked/all-time).
     profile_entries = {}  # song_id -> (song_dict, weight, layer)
@@ -2485,6 +2545,7 @@ def _recommend_music_pinned(
                 count=explore_count,
                 now=now,
                 day_bucket=day_bucket,
+                context_key=seed_context_key,
             )
             opportunistic_wildcard = (mode != "explore")
 
@@ -2657,6 +2718,14 @@ def _recommend_music_pinned(
     explicit_seed_styles = [
         st for sid in explicit_seeds for st in (profile_meta.get(sid, {}).get("styles") or ())
     ]
+    explicit_seed_style_set = {s.casefold() for s in explicit_seed_styles if s}
+    explicit_seed_fam_set = {_style_family(s) for s in explicit_seed_style_set if _style_family(s)}
+    explicit_seed_artists = {
+        a.casefold()
+        for sid in explicit_seeds
+        for a in core._song_artist_names(profile_song_objs.get(sid) or seed_records.get(sid) or {})
+        if a
+    }
 
     def _score_candidate(cand):
         meta = cand_meta.get(cand["id"], {})
@@ -2704,7 +2773,28 @@ def _recommend_music_pinned(
         familiarity_bonus = artist_aff * (0.45 * (1.0 - novelty))
         novelty_score = round((0.0 if cand.get("familiar_artist") else 0.7) + (0.3 if "category" in cand["sources"] else 0.0), 3)
 
-        intrinsic = recall_primary + co_bonus + profile_score + learned_score + familiarity_bonus
+        # In explicit-seed runs, detect and demote purely background-feed tracks (daily/radar/fm) that have
+        # no artist or style connection to the requested seeds so global hits don't leak across distinct seed contexts.
+        seed_unrelated = False
+        if seed_focused and genre is None:
+            cand_src_set = set(cand["sources"])
+            if cand_src_set and cand_src_set.issubset({"daily", "private_radar", "personal_fm"}):
+                cand_style_low = {s.casefold() for s in styles if s}
+                cand_fam_low = {_style_family(s) for s in cand_style_low if _style_family(s)}
+                cand_art_low = {a.casefold() for a in cand["artist_list"] if a}
+                has_seed_tie = bool(
+                    (cand_art_low and explicit_seed_artists and cand_art_low.intersection(explicit_seed_artists))
+                    or (cand_style_low and explicit_seed_style_set and cand_style_low.intersection(explicit_seed_style_set))
+                    or (cand_fam_low and explicit_seed_fam_set and cand_fam_low.intersection(explicit_seed_fam_set))
+                )
+                if not has_seed_tie:
+                    seed_unrelated = True
+        cand["_seed_unrelated"] = seed_unrelated
+        seed_context_penalty = 0.55 if seed_unrelated else 0.0
+        if seed_unrelated:
+            score_notes.append("seed_context_mismatch_demoted")
+
+        intrinsic = recall_primary + co_bonus + profile_score + learned_score + familiarity_bonus - seed_context_penalty
         total = intrinsic - fatigue
         cand["_intrinsic_score"] = intrinsic
         cand["_novelty_score"] = novelty_score
@@ -2773,6 +2863,8 @@ def _recommend_music_pinned(
         pool_size=candidate_pool_size,
         profile_lang_shares=dict(profile_lang_shares),
         wants_instrumental=wants_instrumental,
+        seed_focused=seed_focused,
+        context_key=seed_context_key,
     )
 
     # 12b. Assemble unified song identities, provenance features, listening evidence, exposure history & relations.
@@ -3035,6 +3127,7 @@ def _recommend_music_pinned(
             ("focus_artists", focus_artists),
             ("avoid_artists", avoid_artists),
             ("seed_song_ids", explicit_seeds),
+            ("exclude_song_ids", list(explicit_exclude_ids)),
             ("exclude_recent_exposures", exclude_recent_exposures or None),
         ) if v
     }
@@ -3209,6 +3302,7 @@ def _recommend_music_pinned(
 
     out = {
         "algorithm": ALGORITHM_VERSION,
+        "server_version": core.VERSION,
         "request_id": request_id,
         "recommendation_batch_id": recommendation_batch_id,
         "evidence_level": evidence_level,
@@ -3626,6 +3720,7 @@ def get_taste_memory(core, params):
     summary = _summarize_memory(memory, top=top)
     out = {
         "algorithm": ALGORITHM_VERSION,
+        "server_version": core.VERSION,
         "owner_verified": True,
         **summary,
     }
@@ -4018,7 +4113,7 @@ def get_recommendation_history(core, params):
                     e.setdefault("artist", ent.get("artist"))
     except (OSError, sqlite3.Error) as exc:
         return {"error": f"Could not read recommendation history: {exc}"}
-    return {"algorithm": ALGORITHM_VERSION, **res}
+    return {"algorithm": ALGORITHM_VERSION, "server_version": core.VERSION, **res}
 
 
 def get_feedback_history(core, params):
@@ -4071,7 +4166,7 @@ def get_feedback_history(core, params):
         )
     except (OSError, sqlite3.Error) as exc:
         return {"error": f"Could not read feedback history: {exc}"}
-    return {"algorithm": ALGORITHM_VERSION, **res}
+    return {"algorithm": ALGORITHM_VERSION, "server_version": core.VERSION, **res}
 
 
 def get_listening_sessions(core, params):
@@ -4314,6 +4409,7 @@ def get_user_taste_profile(core, params):
     learned_summary = _summarize_memory(memory, top=top)
     out = {
         "algorithm": ALGORITHM_VERSION,
+        "server_version": core.VERSION,
         "history_sources": snap["history_sources"],
         "owned_library": {"checked": snap["owned_ok"], "known_songs": len(snap["owned_ids"])},
         "top_artists": taste["top_artists"],

@@ -104,7 +104,8 @@ class AdaptiveRecommenderTest(unittest.TestCase):
         self.fm_songs = [shared]
 
         out = self.s.recommend_music({"limit": 5})
-        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.0")
+        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.1")
+        self.assertEqual(out["server_version"], "5.2.0")
         self.assertEqual(out["song_ids"][0], 101)
         top = out["recommendations"][0]
         self.assertEqual(set(top["sources"]), {"daily", "similar", "private_radar", "personal_fm"})
@@ -889,6 +890,72 @@ class AdaptiveRecommenderTest(unittest.TestCase):
             {"last_shown_at": now - 20 * 3600, "shown_count": 2, "converted": 0}, now,
         )
         self.assertGreaterEqual(f_overnight, 1.8)
+
+    def test_v5_2_artist_hard_cap_seed_context_isolation_and_exclude_song_ids(self):
+        # 1. Hard per-artist cap: even if Japanese Football has 4 high-scoring co-occurring tracks,
+        #    it MUST NOT occupy 3 slots (<= 1 when enough distinct artists exist) unless in focus_artists.
+        self.catalog[9500] = _song(9500, "Never Meant", "American Football", "AF1", artist_id=601)
+        self.wiki_map[9500] = _wiki(styles=["朋克-Midwest Emo"], tags=["忧郁"], language="英语", bpm=120)
+        jf_tracks = [_song(9510 + i, f"JF Cut {i}", "Japanese Football", f"JF Alb {i}") for i in range(4)]
+        hop1_emo = [_song(9520 + i, f"Emo Band Song {i}", f"EmoBand{i}", f"EmoAlb{i}") for i in range(6)]
+        hop2_emo = [_song(9530 + i, f"Emo Hop2 Song {i}", f"EmoHopBand{i}", f"EmoHopAlb{i}") for i in range(6)]
+        self.similar_map[9500] = jf_tracks + hop1_emo
+        self.similar_map[9520] = hop2_emo
+        for song in jf_tracks + hop1_emo + hop2_emo:
+            self.wiki_map[song["id"]] = _wiki(styles=["朋克-Midwest Emo"], tags=["忧郁"], language="英语", bpm=118)
+        # 2. Seed-context isolation: a global Mandopop hit in BOTH daily + private_radar with zero emo tie
+        #    MUST NOT leak into the emo seed batch when seed-anchored tracks fill the list!
+        global_ballad = _song(9600, "Behind", "黄淑惠", "BalladAlb")
+        self.wiki_map[9600] = _wiki(styles=["流行-华语流行"], tags=["安静", "治愈"], language="国语", bpm=78)
+        self.daily_songs = jf_tracks + [global_ballad]
+        self.radar_songs = jf_tracks + [global_ballad]
+
+        out = self.s.recommend_music({
+            "limit": 10,
+            "seed_song_ids": [9500],
+            "wildcard_slots": 0,
+            "track_impressions": False,
+        })
+        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.1")
+        self.assertEqual(out["server_version"], "5.2.0")
+        artists = [item["artists"] for item in out["recommendations"]]
+        self.assertLessEqual(artists.count("Japanese Football"), 1)
+        self.assertNotIn(9600, out["song_ids"])
+
+        # Explicitly focusing an artist still allows multiple tracks from that artist.
+        focused = self.s.recommend_music({
+            "limit": 6,
+            "seed_song_ids": [9500],
+            "focus_artists": ["Japanese Football"],
+            "wildcard_slots": 0,
+            "track_impressions": False,
+        })
+        focused_artists = [item["artists"] for item in focused["recommendations"]]
+        self.assertGreaterEqual(focused_artists.count("Japanese Football"), 2)
+
+        # 3. Stateless cross-round deduplication via exclude_song_ids when track_impressions=False.
+        round1 = self.s.recommend_music({
+            "limit": 4,
+            "seed_song_ids": [9500],
+            "wildcard_slots": 0,
+            "track_impressions": False,
+        })
+        round2 = self.s.recommend_music({
+            "limit": 4,
+            "seed_song_ids": [9500],
+            "wildcard_slots": 0,
+            "track_impressions": False,
+            "exclude_song_ids": round1["song_ids"],
+        })
+        self.assertTrue(set(round1["song_ids"]).isdisjoint(set(round2["song_ids"])))
+        self.assertGreaterEqual(round2["filtered"]["already_in_target"], len(round1["song_ids"]))
+        self.assertEqual(round2["decision_context"]["active_constraints"]["exclude_song_ids"], round1["song_ids"])
+
+        # 4. Version visibility across read-only profile & ledger tools.
+        self.assertEqual(self.s.get_taste_memory({})["server_version"], "5.2.0")
+        self.assertEqual(self.s.get_recommendation_history({})["server_version"], "5.2.0")
+        self.assertEqual(self.s.get_feedback_history({})["server_version"], "5.2.0")
+        self.assertEqual(self.s.get_user_taste_profile({})["server_version"], "5.2.0")
 
 
 if __name__ == "__main__":
