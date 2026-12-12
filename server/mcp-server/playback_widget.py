@@ -52,8 +52,14 @@ def iphone_song_links(song_id):
             "app_url": app_url}
 
 
+_WIDGET_HTML_CACHE = None
+
+
 def read_widget(public_url):
-    html = Path(__file__).with_name("playback_widget.html").read_text(encoding="utf-8")
+    global _WIDGET_HTML_CACHE
+    if _WIDGET_HTML_CACHE is None:
+        _WIDGET_HTML_CACHE = Path(__file__).with_name("playback_widget.html").read_text(encoding="utf-8")
+    html = _WIDGET_HTML_CACHE
     ui = {"prefersBorder": True, "csp": {"connectDomains": [], "resourceDomains": []}}
     if public_url:
         ui["domain"] = public_url

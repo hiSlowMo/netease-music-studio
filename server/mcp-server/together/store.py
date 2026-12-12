@@ -6,9 +6,14 @@ import threading
 import time
 
 
+MAX_HISTORY_ROWS = 5000
+
+
 class Store:
     def __init__(self, path):
         if path != ':memory:':
+            if os.path.islink(path):
+                raise ValueError(f"Refusing to open symlinked SQLite path: {path}")
             parent = os.path.dirname(os.path.abspath(path))
             os.makedirs(parent, mode=0o700, exist_ok=True)
             try:
@@ -20,11 +25,12 @@ class Store:
                 fd = os.open(path, flags, 0o600)
                 os.close(fd)
             except FileExistsError:
-                if not os.path.islink(path):
-                    try:
-                        os.chmod(path, 0o600)
-                    except OSError:
-                        pass
+                if os.path.islink(path):
+                    raise ValueError(f"Refusing to open symlinked SQLite path: {path}") from None
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.Lock()
@@ -81,6 +87,11 @@ class Store:
         """Events that never reached the relay in time are no longer worth saying."""
         with self.lock, self.conn:
             self.conn.execute('DELETE FROM inbox WHERE relay_id IS NULL AND created < ?', (time.time() - older_than_s,))
+            self.conn.execute(
+                'DELETE FROM inbox WHERE relay_id IS NOT NULL AND key NOT IN ('
+                'SELECT key FROM inbox WHERE relay_id IS NOT NULL ORDER BY created DESC LIMIT ?)',
+                (MAX_HISTORY_ROWS,),
+            )
 
     def matches_ingress_route(self, relay_id, route):
         with self.lock:
@@ -105,6 +116,11 @@ class Store:
     def finish_reply(self, message_id, state, detail=None):
         with self.lock, self.conn:
             self.conn.execute('UPDATE outbox SET state=?, detail=? WHERE message_id=?', (state, detail, message_id))
+            self.conn.execute(
+                "DELETE FROM outbox WHERE state != 'pending' AND message_id NOT IN ("
+                "SELECT message_id FROM outbox WHERE state != 'pending' ORDER BY message_id DESC LIMIT ?)",
+                (MAX_HISTORY_ROWS,),
+            )
 
     def reply_counts(self):
         with self.lock:

@@ -16,8 +16,10 @@ class CoverError(Exception):
 
 
 def _image_request(core, request, *, timeout=15):
+    pinned_fn = getattr(core, "_pinned_https_handler", None)
+    https_handler = pinned_fn() if callable(pinned_fn) else urllib.request.HTTPSHandler(context=core._ssl_context())
     opener = core._build_strict_opener(
-        urllib.request.HTTPSHandler(context=core._ssl_context()),
+        https_handler,
         urllib.request.HTTPDefaultErrorHandler(),
         urllib.request.HTTPErrorProcessor(),
     )

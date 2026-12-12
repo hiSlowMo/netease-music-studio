@@ -83,7 +83,7 @@ class PlaybackBridge:
     def call(self, name, arguments):
         if not is_playback_call(name, arguments):
             raise BridgeError("Only Mac and mpv playback can use the private bridge.")
-        result = _post(self.port, _BRIDGE_PATH, self.token, {"name": name, "arguments": arguments}, timeout=20)
+        result = _post(self.port, _BRIDGE_PATH, self.token, {"name": name, "arguments": arguments}, timeout=30)
         payload = dict(_unpack_result(result), playback_host="paired_mac")
         result["content"][0]["text"] = json.dumps(payload, ensure_ascii=False)
         if "structuredContent" in result:
@@ -96,7 +96,7 @@ def relay_server(port, token, mcp_port, mcp_token):
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def setup(self):
-            self.request.settimeout(20)
+            self.request.settimeout(30)
             super().setup()
 
         def log_message(self, *args):
@@ -124,7 +124,7 @@ def relay_server(port, token, mcp_port, mcp_token):
                     or not hmac.compare_digest(auth[0], "Bearer " + token)):
                 return self._respond(401, {"error": "Playback bridge authentication required."})
             length = self.headers.get_all("Content-Length", [])
-            if (self.headers.get("Transfer-Encoding") or len(length) != 1
+            if (bool(self.headers.get_all("Transfer-Encoding")) or len(length) != 1
                     or not re.fullmatch(r"[0-9]{1,5}", length[0]) or not 0 < int(length[0]) <= MAX_CALL_BYTES):
                 return self._respond(400, {"error": "Invalid playback request length."})
             try:
@@ -135,7 +135,7 @@ def relay_server(port, token, mcp_port, mcp_token):
                 return self._respond(403, {"error": "Only Mac and mpv playback tools may use this bridge."})
             try:
                 answer = _post(mcp_port, "/mcp", mcp_token, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                               "params": {"name": request["name"], "arguments": request["arguments"]}}, timeout=18)
+                               "params": {"name": request["name"], "arguments": request["arguments"]}}, timeout=28)
                 result = answer.get("result")
                 _unpack_result(result)
             except BridgeError:
@@ -145,22 +145,63 @@ def relay_server(port, token, mcp_port, mcp_token):
     return http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 
+def _read_local_mcp_config(env_path=None):
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [os.path.abspath(os.path.expanduser(env_path))] if env_path else [
+        os.path.join(os.path.dirname(os.path.dirname(here)), ".env"),
+        os.path.join(here, ".env"),
+    ]
+    file_env = {}
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    for raw_line in f.read().split("\n"):
+                        line = raw_line.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+                        k, _, v = line.partition("=")
+                        k, v = k.strip(), v.strip()
+                        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                            v = v[1:-1]
+                        if k:
+                            file_env[k] = v
+            except OSError:
+                pass
+            break
+    auth_token = (
+        os.environ.get("MCP_AUTH_TOKEN")
+        or os.environ.get("MCP_ACCESS_TOKEN")
+        or file_env.get("MCP_AUTH_TOKEN")
+        or file_env.get("MCP_ACCESS_TOKEN")
+        or ""
+    ).strip()
+    try:
+        mcp_port = int(os.environ.get("MCP_PORT") or file_env.get("MCP_PORT") or "3456")
+    except ValueError:
+        mcp_port = 3456
+    return auth_token, mcp_port
+
+
 def main():
     parser = argparse.ArgumentParser(description="Local NetEase Music Studio playback relay")
     parser.add_argument("--listen-port", type=int, required=True)
     parser.add_argument("--token-file", required=True)
+    parser.add_argument("--env", default=None, help="Optional .env file for local MCP token/port")
+    parser.add_argument("--mcp-port", type=int, default=None, help="Optional local MCP port override")
     options = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("The local playback relay must run on the Mac.")
-    import server
+    auth_token, configured_port = _read_local_mcp_config(options.env)
+    mcp_port = options.mcp_port if options.mcp_port is not None else configured_port
 
-    if not server.AUTH_TOKEN or not 1024 <= options.listen_port <= 65535 or options.listen_port == server.PORT:
+    if not auth_token or not 1024 <= options.listen_port <= 65535 or options.listen_port == mcp_port:
         parser.error("Use a separate loopback port and configure a static token on the local MCP.")
     try:
         token = bridge_token(options.token_file)
-        if hmac.compare_digest(token.encode(), server.AUTH_TOKEN.encode()):
+        if hmac.compare_digest(token.encode(), auth_token.encode()):
             parser.error("Use a separate playback bridge token, not the Mac MCP token.")
-        with relay_server(options.listen_port, token, server.PORT, server.AUTH_TOKEN) as listener:
+        with relay_server(options.listen_port, token, mcp_port, auth_token) as listener:
             listener.serve_forever()
     except (OSError, ValueError):
         parser.error("Could not open the local relay or its private token file.")

@@ -221,8 +221,8 @@ class DecisionInfrastructureTest(unittest.TestCase):
             "llm_candidates": [{"song_id": 105, "reason": "Warm jazz-rap adjacent soul groove", "confidence": 1.2}],
             "source_agent": "gemini",
         })
-        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.3")
-        self.assertEqual(out["server_version"], "5.2.2")
+        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.4")
+        self.assertEqual(out["server_version"], "5.3.0")
         self.assertTrue(out["request_id"].startswith("req_"))
         self.assertTrue(out["recommendation_batch_id"].startswith("batch_"))
         self.assertEqual(out["strategy_variant"], "llm_curated")

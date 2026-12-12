@@ -25,7 +25,7 @@ _INSTRUMENTAL_VARIANT_RE = re.compile(
 _VERSION_PATTERNS = (
     ("instrumental", re.compile(r"(?:伴奏|纯伴奏|消音|卡拉\s*ok|instrumental|off\s*vocal|karaoke)", re.IGNORECASE)),
     ("live", re.compile(r"(?:\blive\b|现场版?|演唱会|unplugged\s+live)", re.IGNORECASE)),
-    ("remaster", re.compile(r"(?:remaster(?:ed)?|重制版?)", re.IGNORECASE)),
+    ("remaster", re.compile(r"(?:remaster(?:ed)?|重制版?|重置版?)", re.IGNORECASE)),
     ("acoustic", re.compile(r"(?:acoustic|不插电|吉他版|钢琴版|清唱版?)", re.IGNORECASE)),
     ("remix", re.compile(r"(?:remix|dj版?|speed\s*up|slowed|reverb|mashup)", re.IGNORECASE)),
     ("demo", re.compile(r"(?:\bdemo\b|小样)", re.IGNORECASE)),
@@ -33,12 +33,15 @@ _VERSION_PATTERNS = (
     ("edit", re.compile(r"(?:radio\s*edit|single\s*edit|short\s*edit|clean\s*edit|(?<![a-z])edit\b)", re.IGNORECASE)),
 )
 _VARIANT_STRIP_PAREN_RE = re.compile(
-    r"\s*[\(\[（【]\s*(?:(?:19|20)\d{2}\s+)?(?:"
+    r"\s*[\(\[（【]\s*(?:"
+    r"(?:(?:19|20)\d{2}\s+)?(?:"
     r"feat\.?|ft\.?|with\s+|live\b|remaster(?:ed)?|acoustic|demo|remix|radio\s*edit|edit\b|"
     r"dj版?|伴奏|纯伴奏|伴奏版|消音|卡拉\s*ok|instrumental|off\s*vocal|karaoke|"
-    r"现场|吉他版|钢琴版|清唱|纯音乐|完整版|原版|重制|中文版|英文版|日文版|speed\s*up|"
-    r"ver(?:sion)?\.?|explicit|clean|bonus\s*track|single\s*version|album\s*version|ost|主题曲|片尾曲|插曲"
-    r")[^)\]）】]*[\)\]）】]\s*$",
+    r"现场|吉他版|钢琴版|清唱|纯音乐|完整版|原版|重制|重置|中文版|国语版|粤语版|英文版|日文版|speed\s*up|"
+    r"ver(?:sion)?\.?|explicit|clean|bonus\s*track|single\s*version|album\s*version|ost|主题曲|片尾曲|插曲|推广曲"
+    r")[^)\]）】]*"
+    r"|[^)\]）】]{0,36}?(?:演唱会|巡演|音乐节|现场版?|live版?|主题曲|片尾曲|插曲|推广曲|\bost\b|重置版?|重制版?|粤语版|国语版)"
+    r")\s*[\)\]）】]\s*$",
     re.IGNORECASE,
 )
 _VARIANT_STRIP_DASH_RE = re.compile(
@@ -599,18 +602,25 @@ def build_history_index(core, *, weekly_songs, weekly_counts, all_songs, all_cou
                 entry["artist"] = ", ".join(arts)
             if entry["title"] and entry["artists"]:
                 ct = canonical_title(entry["title"])
-                pa = canonical_artist(entry["artists"][0])
-                if ct and pa and not (len(ct) == 1 and ct.isascii()):
-                    prev = by_work.get((ct, pa))
-                    if prev is None or (prev["version_tag"] != "studio" and entry["version_tag"] == "studio") or entry["play_count"] > prev["play_count"]:
-                        by_work[(ct, pa)] = entry
+                norm_entry_arts = [ca for raw_a in entry["artists"][:3] if (ca := canonical_artist(raw_a))]
+                if ct and norm_entry_arts and not (len(ct) == 1 and ct.isascii()):
+                    for idx_a, ca in enumerate(norm_entry_arts):
+                        prev = by_work.get((ct, ca))
+                        if prev is None or (
+                            idx_a == 0 and (
+                                (prev["version_tag"] != "studio" and entry["version_tag"] == "studio")
+                                or entry["play_count"] > prev["play_count"]
+                            )
+                        ):
+                            by_work[(ct, ca)] = entry
                     bucket = by_title.setdefault(ct, [])
                     if all(b["song_id"] != entry["song_id"] for b in bucket) and len(bucket) < 5:
                         bucket.append(entry)
                     for al in extract_aliases(song_obj):
                         cal = canonical_title(al)
                         if cal:
-                            by_alias.setdefault((cal, pa), entry)
+                            for ca in norm_entry_arts:
+                                by_alias.setdefault((cal, ca), entry)
 
     for sid, song in (weekly_songs or {}).items():
         _merge_song(sid, song, plays=weekly_counts.get(sid, 1))
@@ -632,8 +642,30 @@ def build_history_index(core, *, weekly_songs, weekly_counts, all_songs, all_cou
     for sid, pls in (owned_song_playlists or {}).items():
         for pl in pls:
             _merge_song(sid, (owned_songs or {}).get(sid) or (liked_details or {}).get(sid), playlist_info=pl)
+    local_ent_by_id = {}
+    missing_local_meta = [
+        sid for sid in local_map
+        if sid not in (weekly_songs or {}) and sid not in (all_songs or {})
+        and sid not in (liked_details or {}) and sid not in (owned_songs or {})
+    ]
+    state = getattr(core, "MUSIC_STATE", None)
+    if missing_local_meta and state is not None and hasattr(state, "get_song_entities"):
+        try:
+            for sid_k, ent in state.get_song_entities(missing_local_meta[:500]).items():
+                title_e = ent.get("title")
+                art_e = ent.get("artist") or ""
+                arts_e = [a.strip() for a in str(art_e).split(",") if a.strip() and a.strip() != "?"]
+                if title_e and title_e != "?" and arts_e:
+                    local_ent_by_id[int(sid_k)] = {
+                        "id": int(sid_k),
+                        "name": title_e,
+                        "ar": [{"name": a} for a in arts_e],
+                        "alia": ent.get("aliases") or [],
+                    }
+        except Exception:
+            local_ent_by_id = {}
     for sid, (plays, last_at) in local_map.items():
-        _merge_song(sid, None, plays=plays, last_at=last_at)
+        _merge_song(sid, local_ent_by_id.get(sid), plays=plays, last_at=last_at)
 
     return {"by_id": by_id, "by_isrc": by_isrc, "by_work": by_work, "by_alias": by_alias, "by_title": by_title}
 
@@ -641,7 +673,13 @@ def build_history_index(core, *, weekly_songs, weekly_counts, all_songs, all_cou
 def compute_candidate_relations(items, *, top_k=3, full_matrix=False):
     """Compute pairwise musical relations among candidates and return Top-K neighbors + cluster summary."""
     if not items:
-        return {}, {"clusters": {}, "bridge_candidates": [], "avg_pairwise_similarity": 0.0}
+        return {}, {
+            "avg_pairwise_similarity": 0.0,
+            "intra_list_diversity": None,
+            "genre_clusters": {},
+            "repeated_artists": {},
+            "bridge_candidates": [],
+        }
 
     def _feat_val(item, key):
         feats = item.get("music_features") or {}
@@ -709,6 +747,7 @@ def compute_candidate_relations(items, *, top_k=3, full_matrix=False):
         return round(min(1.0, sim), 3), rels
 
     neighbors_by_id = {}
+    full_edges_by_id = {}
     all_sims = []
     n = len(items)
     for i in range(n):
@@ -730,6 +769,7 @@ def compute_candidate_relations(items, *, top_k=3, full_matrix=False):
                     "relations": rels,
                 })
         edges.sort(key=lambda e: (-e["similarity"], e["song_id"]))
+        full_edges_by_id[a["id"]] = edges
         neighbors_by_id[a["id"]] = edges if full_matrix else edges[:top_k]
 
     # Summarize artist concentration, genre clusters, and bridge pairs (verified anchor -> adjacent discovery).
@@ -744,7 +784,7 @@ def compute_candidate_relations(items, *, top_k=3, full_matrix=False):
         if item.get("artist_list"):
             artist_concentration[item["artist_list"][0]] += 1
         if item.get("tier") == "verified":
-            for nb in neighbors_by_id.get(item["id"], []):
+            for nb in full_edges_by_id.get(item["id"], []):
                 if tier_by_id.get(nb["song_id"]) == "adjacent" and nb["similarity"] >= 0.25:
                     bridges.append({
                         "anchor_song_id": item["id"],
@@ -757,9 +797,10 @@ def compute_candidate_relations(items, *, top_k=3, full_matrix=False):
                     break
 
     avg_sim = round(sum(all_sims) / len(all_sims), 4) if all_sims else 0.0
+    ild = round(max(0.0, 1.0 - avg_sim), 4) if n >= 2 else None
     summary = {
         "avg_pairwise_similarity": avg_sim,
-        "intra_list_diversity": round(max(0.0, 1.0 - avg_sim), 4),
+        "intra_list_diversity": ild,
         "genre_clusters": dict(genre_clusters.most_common(8)),
         "repeated_artists": {k: v for k, v in artist_concentration.items() if v > 1},
         "bridge_candidates": bridges[:6],

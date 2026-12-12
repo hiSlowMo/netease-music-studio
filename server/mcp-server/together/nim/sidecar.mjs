@@ -37,7 +37,20 @@ let chatroom = null;
 let roomNumber = null;
 let pendingEnter = null;
 let activeTicketChild = null;
+let activeTicketDir = null;
 let cmdQueue = Promise.resolve();
+
+function cleanupActiveTicket() {
+  if (activeTicketChild) {
+    try { activeTicketChild.kill("SIGKILL"); } catch {}
+    activeTicketChild = null;
+  }
+  if (activeTicketDir) {
+    const dir = activeTicketDir;
+    activeTicketDir = null;
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+}
 
 function runtime() {
   if (chatroom) return chatroom;
@@ -78,7 +91,9 @@ function requestTicket(accId, token, number) {
     stdio: ["ignore", "ignore", "ignore", "ipc"],
   });
   activeTicketChild = child;
+  activeTicketDir = dataDir;
   const cleanupDir = () => {
+    if (activeTicketDir === dataDir) activeTicketDir = null;
     try { rmSync(dataDir, { recursive: true, force: true }); } catch {}
   };
   child.once("exit", () => {
@@ -130,6 +145,7 @@ const handlers = {
     if (!chatroom || roomNumber === null) throw new Error("not connected");
     if (Number(cmd.chatRoomId) !== roomNumber) throw new Error("room changed");
     const id = cmd.msg?.client_msg_id_;
+    if (sendRids.size >= 500) sendRids.delete(sendRids.keys().next().value);
     sendRids.set(id, cmd.rid);
     if (!chatroom.sendMsg(roomNumber, cmd.msg, "")) {
       sendRids.delete(id);
@@ -142,7 +158,7 @@ const handlers = {
     emit({ ev: "disconnected", rid: cmd.rid });
   },
   async shutdown() {
-    if (activeTicketChild) { try { activeTicketChild.kill("SIGKILL"); } catch {} }
+    cleanupActiveTicket();
     if (chatroom && roomNumber !== null) { try { chatroom.exit(roomNumber, ""); } catch {} }
     process.exit(0);
   },
@@ -151,15 +167,17 @@ const handlers = {
 createInterface({ input: process.stdin }).on("line", (line) => {
   let cmd;
   try { cmd = JSON.parse(line); } catch { return; }
+  if (!cmd || typeof cmd !== "object" || typeof cmd.op !== "string" || !Object.hasOwn(handlers, cmd.op)) {
+    return emit({ ev: "error", rid: cmd?.rid, op: cmd?.op, message: "unknown op" });
+  }
   const handler = handlers[cmd.op];
-  if (!handler) return emit({ ev: "error", rid: cmd.rid, op: cmd.op, message: "unknown op" });
   cmdQueue = cmdQueue.then(async () => {
     try { await handler(cmd); } catch (error) {
       emit({ ev: "error", rid: cmd.rid, op: cmd.op, message: String(error?.message || error) });
     }
   });
 }).on("close", () => {
-  if (activeTicketChild) { try { activeTicketChild.kill("SIGKILL"); } catch {} }
+  cleanupActiveTicket();
   process.exit(0);
 });
 

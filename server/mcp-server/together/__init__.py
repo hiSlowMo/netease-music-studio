@@ -42,13 +42,24 @@ def tool_events(params):
     return {'events': [{k: e.get(k) for k in ('seq', 'kind', 'text', 'sender', 'room_id', 'wake')} for e in events], 'cursor': last}
 
 
+MAX_TOOL_CHAT_CHARS = 2000
+MAX_TOOL_CHAT_BUBBLES = 8
+
+
 def tool_send_chat(params):
     raw_text = params.get('text')
-    text = raw_text.strip() if isinstance(raw_text, str) else ''
+    if not isinstance(raw_text, str):
+        return {'error': 'text required'}
+    text = raw_text.strip()
     if not text:
         return {'error': 'text required'}
+    if len(text) > MAX_TOOL_CHAT_CHARS:
+        return {'error': f'text must be {MAX_TOOL_CHAT_CHARS} characters or fewer'}
     from .relay import split_reply
-    for part in split_reply(text):
+    parts = split_reply(text)
+    if len(parts) > MAX_TOOL_CHAT_BUBBLES:
+        return {'error': f'too many chat bubbles in one call (max {MAX_TOOL_CHAT_BUBBLES})'}
+    for part in parts:
         result = STATE['worker'].send_chat(part)
         if not result.get('ok'):
             return {'error': result.get('error'), 'uncertain': result.get('uncertain', False)}
@@ -159,6 +170,7 @@ def setup(core, env=None):
         bridge = RelayBridge(RelayClient(relay_url, env.get('COMPANION_RELAY_SECRET', ''), env.get('COMPANION_RELAY_CA_FILE') or None),
                              Store(os.path.join(data_dir, 'bridge.sqlite')), worker, env.get('COMPANION_SESSION', ''))
         worker.sinks.append(bridge.accept)
+        worker.relay = bridge
         STATE['relay'] = bridge
         bridge.start()
         logger.info("Listen Together: forwarding room events to the companion relay")

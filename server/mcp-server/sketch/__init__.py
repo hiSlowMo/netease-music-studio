@@ -10,11 +10,14 @@ import gc
 import json
 import logging
 import threading
+import time
 import urllib.request
 
 logger = logging.getLogger('netease-mcp')
 
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
+MAX_DOWNLOAD_SECONDS = 45.0
+MAX_DURATION_S = 900
 STATE = {}
 _busy = threading.Lock()
 
@@ -38,12 +41,33 @@ def _audio_url(core, song_id):
 
 def _download(url, core=None):
     req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0', 'Referer': 'https://music.163.com/'})
-    opener = getattr(core, '_media_urlopen', urllib.request.urlopen) if core is not None else urllib.request.urlopen
-    with opener(req, timeout=30) as resp:
-        data = resp.read(MAX_AUDIO_BYTES + 1)
-    if len(data) > MAX_AUDIO_BYTES:
-        raise ValueError('audio larger than expected')
-    return data
+    if core is not None and hasattr(core, '_media_urlopen'):
+        opener = core._media_urlopen
+    elif core is not None and getattr(core, 'ALLOW_PRIVATE_MEDIA', False):
+        opener = urllib.request.urlopen
+    else:
+        raise ValueError('secure media opener required')
+    deadline = time.monotonic() + MAX_DOWNLOAD_SECONDS
+    chunks = bytearray()
+    with opener(req, timeout=20) as resp:
+        raw_len = resp.headers.get('Content-Length') if getattr(resp, 'headers', None) else None
+        if raw_len:
+            try:
+                if int(raw_len) > MAX_AUDIO_BYTES:
+                    raise ValueError('audio larger than expected')
+            except ValueError as exc:
+                if 'larger than expected' in str(exc):
+                    raise
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError('audio download timed out')
+            piece = resp.read(65536)
+            if not piece:
+                break
+            chunks.extend(piece)
+            if len(chunks) > MAX_AUDIO_BYTES:
+                raise ValueError('audio larger than expected')
+    return bytes(chunks)
 
 
 def _netease_notes(core, song_id):
@@ -93,9 +117,11 @@ def song_sketch(params):
         decoded = miniaudio.decode(data, output_format=miniaudio.SampleFormat.FLOAT32,
                                    nchannels=1, sample_rate=SAMPLE_RATE)
         del data
-        samples = np.frombuffer(decoded.samples, dtype=np.float32)
+        raw_samples = np.frombuffer(decoded.samples, dtype=np.float32)
+        samples = np.array(raw_samples[:MAX_DURATION_S * SAMPLE_RATE], dtype=np.float32, copy=True)
+        del raw_samples, decoded
         result = analyse(samples, SAMPLE_RATE)
-        del samples, decoded
+        del samples
         helper.join(timeout=20)
         out = {"song": side.get('song'), "sketch": describe(result, trial)}
         if side.get('notes'):

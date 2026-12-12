@@ -123,6 +123,7 @@ def evaluate_offline_history(state, owner, *, now=None):
         imp_rows = conn.execute("""
             SELECT song_id, last_shown_at, shown_count, converted, exposure_kind, styles
             FROM rec_impressions WHERE owner = ? AND exposure_kind = 'primary'
+            ORDER BY last_shown_at DESC
         """, (owner,)).fetchall()
         batch_rows = conn.execute("""
             SELECT request_id, batch_id, created_at, algorithm_version, strategy_variant,
@@ -134,14 +135,19 @@ def evaluate_offline_history(state, owner, *, now=None):
             FROM rec_exposure_events WHERE owner = ? ORDER BY created_at DESC
         """, (owner,)).fetchall()
 
-    # Separate explicit vs implicit feedback strictly; resolve latest explicit feedback per song!
+    # Separate explicit vs implicit feedback strictly; resolve latest explicit feedback per song (honoring unblock)!
     explicit_fb = [r for r in fb_rows if r["origin"] == "explicit" and r["action"] not in ("unblock", "delivered", "impression", "audition")]
     implicit_fb = [r for r in fb_rows if r["origin"] != "explicit" and r["action"] not in ("unblock", "delivered", "impression", "audition")]
 
     latest_explicit_by_song = {}
-    for r in explicit_fb:
-        if r["song_id"]:
-            latest_explicit_by_song[str(r["song_id"])] = r
+    for r in fb_rows:
+        if r["origin"] != "explicit" or not r["song_id"] or r["action"] in ("delivered", "impression", "audition"):
+            continue
+        sid_s = str(r["song_id"])
+        if r["action"] == "unblock":
+            latest_explicit_by_song.pop(sid_s, None)
+        else:
+            latest_explicit_by_song[sid_s] = r
     exp_pos_songs = {
         sid for sid, r in latest_explicit_by_song.items()
         if float(r["weight"] or 0) > 0.3 or (r["rating"] is not None and int(r["rating"]) >= 4)
@@ -185,7 +191,7 @@ def evaluate_offline_history(state, owner, *, now=None):
                 hits = sum(1 for r in top10 if str(r["song_id"]) in exp_pos_songs)
                 p10_vals.append(hits / len(rated_in_batch))
                 rels = [1.0 if str(r["song_id"]) in exp_pos_songs else 0.0 for r in top10]
-                ideal_hits = min(10, max(hits, len(exp_pos_songs)))
+                ideal_hits = min(len(top10), max(hits, len(exp_pos_songs)))
                 idcg = _dcg_at_k([1.0] * ideal_hits, 10)
                 ndcg10_vals.append(_dcg_at_k(rels, 10) / idcg if idcg > 0 else 0.0)
                 if exp_pos_songs:
@@ -287,11 +293,14 @@ def evaluate_offline_history(state, owner, *, now=None):
     delivered_song_set = (
         {str(r["song_id"]) for r in delivered_events} if delivered_events else {str(r["song_id"]) for r in imp_rows}
     )
+    scoped_skips = (skip_songs & delivered_song_set) if delivered_song_set else skip_songs
+    scoped_completes = (complete_songs & delivered_song_set) if delivered_song_set else complete_songs
+    delivered_saves = (save_songs & delivered_song_set) if delivered_song_set else save_songs
     played_or_audited = len(
-        complete_songs | skip_songs | save_songs | {str(r["song_id"]) for r in imp_rows if int(r["converted"] or 0) == 2}
+        scoped_completes | scoped_skips | delivered_saves
+        | {str(r["song_id"]) for r in imp_rows if int(r["converted"] or 0) == 2}
     )
-    skip_rate = round(len(skip_songs) / max(1, played_or_audited), 4) if played_or_audited else None
-    delivered_saves = save_songs & delivered_song_set if delivered_song_set else save_songs
+    skip_rate = round(len(scoped_skips) / max(1, played_or_audited), 4) if played_or_audited else None
     save_rate = round(min(1.0, len(delivered_saves) / max(1, unique_delivered_songs)), 4) if unique_delivered_songs else None
 
     # Duplicate rate
@@ -441,6 +450,28 @@ def _compare_strategy_variants(batch_rows, delivered_by_req, fb_rows):
         if r["song_id"]:
             fb_by_song.setdefault(str(r["song_id"]), []).append(r)
 
+    # Map unlinked feedback (request_id IS NULL) to the single most recent preceding batch that delivered that song!
+    batches_chron = sorted(batch_rows, key=lambda r: float(r["created_at"]))
+    batch_song_sets = {
+        b["request_id"]: {str(e["song_id"]) for e in delivered_by_req.get(b["request_id"], ())}
+        for b in batches_chron
+    }
+    inferred_fb_by_req = {}
+    for r in fb_rows:
+        if r["origin"] != "explicit" or r["action"] in ("unblock", "delivered", "impression", "audition"):
+            continue
+        if r["request_id"] or not r["song_id"]:
+            continue
+        sid_s = str(r["song_id"])
+        fb_ts = float(r["created_at"])
+        matched_req = None
+        for b in reversed(batches_chron):
+            if float(b["created_at"]) <= fb_ts + 60.0 and sid_s in batch_song_sets.get(b["request_id"], ()):
+                matched_req = b["request_id"]
+                break
+        if matched_req is not None:
+            inferred_fb_by_req.setdefault(matched_req, []).append(r)
+
     buckets = {}
     for b in batch_rows:
         variant = b["strategy_variant"] or "mcp_raw"
@@ -453,13 +484,8 @@ def _compare_strategy_variants(batch_rows, delivered_by_req, fb_rows):
         agg["delivered"] += len(evs) or int(b["delivered_count"] or 0)
         agg["novel_delivered"] += sum(1 for e in evs if (e["tier"] or "") in ("adjacent", "wildcard"))
         linked_fb = list(fb_by_req.get(b["request_id"], ()))
-        if not linked_fb and evs:
-            b_ts = float(b["created_at"])
-            for e in evs:
-                for fr in fb_by_song.get(str(e["song_id"]), ()):
-                    if fr["request_id"] is None and float(fr["created_at"]) >= b_ts - 60.0:
-                        linked_fb.append(fr)
-                        break
+        if not linked_fb:
+            linked_fb = list(inferred_fb_by_req.get(b["request_id"], ()))
         for fr in linked_fb:
             agg["rated"] += 1
             if float(fr["weight"] or 0) > 0.3:

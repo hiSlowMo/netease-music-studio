@@ -11,13 +11,26 @@ import hashlib
 import hmac
 import html
 import os
+import re
 import secrets
 import tempfile
 import threading
 import time
 import urllib.parse
 
-from oauth import OAuthError, _sign, _verify
+from oauth import OAuthError, _evict_failed_login_slot, _sign, _verify, normalize_rate_limit_key
+
+_COOKIE_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def _valid_cookie_token(name: str, value: str) -> bool:
+    return (
+        bool(name)
+        and bool(value)
+        and bool(_COOKIE_NAME_RE.fullmatch(name))
+        and value.isascii()
+        and all(0x20 <= ord(ch) <= 0x7E and ch != ";" for ch in value)
+    )
 
 # --- Pure-Python QR Code encoder (ISO/IEC 18004, Byte mode, EC Level L, V1-V10) ---
 
@@ -427,9 +440,7 @@ def parse_set_cookies(set_cookie_headers: list[str] | None, raw_cookie: str = ""
             continue
         name, _, value = parts[0].partition("=")
         name, value = name.strip(), value.strip()
-        if (not name or not value
-                or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in name)
-                or any(ch in value for ch in ("\r", "\n", "\x00"))):
+        if not _valid_cookie_token(name, value):
             continue
         attrs: dict[str, str] = {}
         for attr in parts[1:]:
@@ -455,9 +466,9 @@ def parse_set_cookies(set_cookie_headers: list[str] | None, raw_cookie: str = ""
         for part in str(raw_cookie).split(";"):
             k, sep, v = part.strip().partition("=")
             k, v = k.strip(), v.strip()
-            if sep and k and v and k.lower() not in {
+            if sep and _valid_cookie_token(k, v) and k.lower() not in {
                 "path", "domain", "expires", "max-age", "httponly", "secure", "samesite"
-            } and not any(ch in v for ch in ("\r", "\n")):
+            }:
                 jar.setdefault(k, v)
     return jar
 
@@ -470,11 +481,12 @@ def merge_cookie_jar(existing_raw: str, updates: dict[str, str]) -> str:
         raw = "MUSIC_U=" + raw
     for part in raw.split(";"):
         k, sep, v = part.strip().partition("=")
-        if sep and k.strip() and v.strip():
-            jar[k.strip()] = v.strip()
-    for k, v in updates.items():
-        if k and v and not any(ch in v for ch in ("\r", "\n")):
+        k, v = k.strip(), v.strip()
+        if sep and _valid_cookie_token(k, v):
             jar[k] = v
+    for k, v in updates.items():
+        if isinstance(k, str) and isinstance(v, str) and _valid_cookie_token(k.strip(), v.strip()):
+            jar[k.strip()] = v.strip()
     # Put MUSIC_U and __csrf first for readability.
     ordered = []
     for key in ("MUSIC_U", "__csrf"):
@@ -488,18 +500,25 @@ def merge_cookie_jar(existing_raw: str, updates: dict[str, str]) -> str:
 
 def save_cookie_to_env(env_path: str, cookie_str: str, csrf: str = "") -> str:
     """Atomically update NETEASE_COOKIE (reconciling NETEASE_CSRF and dropping stale NETEASE_UID) in .env with 0600 permissions."""
-    if not cookie_str or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in cookie_str):
+    if (not isinstance(cookie_str, str) or not cookie_str or not cookie_str.isascii()
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in cookie_str)):
         raise ValueError("invalid cookie value")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in csrf):
+    if (not isinstance(csrf, str) or not csrf.isascii()
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in csrf)):
         raise ValueError("invalid csrf value")
     env_path = os.path.abspath(env_path)
+    if os.path.islink(env_path):
+        env_path = os.path.realpath(env_path)
     parent = os.path.dirname(env_path)
     os.makedirs(parent, exist_ok=True)
 
     existing_lines: list[str] = []
     if os.path.isfile(env_path):
         with open(env_path, "r", encoding="utf-8") as f:
-            existing_lines = f.read().splitlines()
+            raw_text = f.read()
+        existing_lines = [line.rstrip("\r") for line in raw_text.split("\n")]
+        if existing_lines and existing_lines[-1] == "":
+            existing_lines.pop()
 
     new_lines: list[str] = []
     wrote_cookie = False
@@ -575,8 +594,13 @@ def create_qr_session(core) -> dict:
     if not isinstance(data, dict) or data.get("code") != 200 or not data.get("unikey"):
         return {"error": "Failed to create QR login key", "detail": data}
     unikey = str(data["unikey"]).strip()
+    if not unikey or len(unikey) > 128:
+        return {"error": "NetEase returned an invalid QR login key"}
     url = f"https://music.163.com/login?codekey={urllib.parse.quote(unikey, safe='')}"
-    matrix = encode_qr(url)
+    try:
+        matrix = encode_qr(url)
+    except ValueError:
+        return {"error": "QR login URL exceeded maximum QR payload size"}
     return {
         "unikey": unikey,
         "url": url,
@@ -700,6 +724,7 @@ class WebLoginManager:
         if self._oauth is not None:
             self._oauth._check_password(address, password)
             return
+        addr_key = normalize_rate_limit_key(address)
         with self._lock:
             now = int(self._now())
             cutoff = now - self._LOGIN_WINDOW
@@ -710,17 +735,17 @@ class WebLoginManager:
                     self._failed_logins[key] = recent
                 else:
                     del self._failed_logins[key]
-            if len(self._failed_logins.get(address, ())) >= 5:
+            if len(self._failed_logins.get(addr_key, ())) >= 5:
                 raise OAuthError("temporarily_unavailable", "该地址尝试过多，请稍后再试", 429)
             if len(self._global_failures) >= 50 and now < self._next_login_attempt:
                 raise OAuthError("temporarily_unavailable", "登录请求过多，请稍后再试", 429)
             self._next_login_attempt = now + 60
             if hmac.compare_digest(str(password).encode(), self._static_token.encode()):
-                self._failed_logins.pop(address, None)
+                self._failed_logins.pop(addr_key, None)
                 return
-            if address not in self._failed_logins and len(self._failed_logins) >= self._MAX_FAILED_IPS:
-                self._failed_logins.pop(next(iter(self._failed_logins)))
-            self._failed_logins.setdefault(address, []).append(now)
+            if addr_key not in self._failed_logins and len(self._failed_logins) >= self._MAX_FAILED_IPS:
+                _evict_failed_login_slot(self._failed_logins, self._MAX_FAILED_IPS)
+            self._failed_logins.setdefault(addr_key, []).append(now)
             self._global_failures.append(now)
             raise OAuthError("access_denied", "凭据错误", 200, show_form=True)
 

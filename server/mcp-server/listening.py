@@ -57,7 +57,10 @@ def summarize(events, tz, metadata, top, *, measured=False):
     for event in events:
         song_id = event["song_id"]
         tracks[song_id] += 1
-        titles[song_id] = event["name"]
+        if event["name"] and (song_id not in titles or titles[song_id] in ("?", f"Song {song_id}")):
+            titles[song_id] = event["name"]
+        elif song_id not in titles:
+            titles[song_id] = event["name"] or f"Song {song_id}"
         artists.update(event["artists"])
         if event["album"]:
             albums[event["album"]] += 1

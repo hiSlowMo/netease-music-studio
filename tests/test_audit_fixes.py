@@ -75,7 +75,7 @@ class SecurityAndTransportAuditTest(unittest.TestCase):
             for _ in range(5):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                 try:
-                    conn.putrequest("POST", "/login")
+                    conn.putrequest("POST", "/login", skip_host=True)
                     conn.putheader("Host", f"127.0.0.1:{port}")
                     conn.putheader("Content-Type", "application/x-www-form-urlencoded")
                     conn.putheader("X-Forwarded-For", "1.1.1.1")
@@ -91,7 +91,7 @@ class SecurityAndTransportAuditTest(unittest.TestCase):
             # 6th attempt from same rightmost IP (even with different first header) must get 429.
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
             try:
-                conn.putrequest("POST", "/login")
+                conn.putrequest("POST", "/login", skip_host=True)
                 conn.putheader("Host", f"127.0.0.1:{port}")
                 conn.putheader("Content-Type", "application/x-www-form-urlencoded")
                 conn.putheader("X-Forwarded-For", "9.9.9.9")
@@ -561,7 +561,7 @@ class TogetherSketchAndAnnotationsAuditTest(unittest.TestCase):
         import sketch
         import together
         s = load_server()
-        self.assertEqual(s.VERSION, "5.2.2")
+        self.assertEqual(s.VERSION, "5.3.0")
         self.assertFalse(hasattr(s, "_related_album_songs"))
         self.assertEqual(len(s.TOOLS), 83)
         for tool in (*s.TOOLS, *together.TOOLS, sketch.TOOL):

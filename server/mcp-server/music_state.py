@@ -11,9 +11,9 @@ from contextlib import closing, contextmanager
 
 _AGENT_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _AGENT_ALIAS_RULES = (
-    (re.compile(r"^(?:openai[-_\s]?mcp|chatgpt(?:[-_\s/].*)?)$", re.IGNORECASE), "chatgpt"),
+    (re.compile(r"^(?:openai[-_\s]?(?:mcp|connector)?(?:[-_\s/].*)?|chatgpt(?:\.com)?(?:[-_\s/].*)?)$", re.IGNORECASE), "chatgpt"),
     (re.compile(r"^claude[-_\s]?code(?:[-_\s/].*)?$", re.IGNORECASE), "claude-code"),
-    (re.compile(r"^claude(?:[-_\s]?(?:ai|desktop))?(?:[-_\s/].*)?$", re.IGNORECASE), "claude"),
+    (re.compile(r"^claude(?:\.ai)?(?:[-_\s]?(?:ai|desktop))?(?:[-_\s/].*)?$", re.IGNORECASE), "claude"),
     (re.compile(r"^codex(?:[-_\s/].*)?$", re.IGNORECASE), "codex"),
     (re.compile(r"^gemini(?:[-_\s/].*)?$", re.IGNORECASE), "gemini"),
     (re.compile(r"^dot(?:[-_\s/].*)?$", re.IGNORECASE), "dot"),
@@ -21,6 +21,7 @@ _AGENT_ALIAS_RULES = (
     (re.compile(r"^cherry[-_\s]?studio(?:[-_\s/].*)?$", re.IGNORECASE), "cherry-studio"),
     (re.compile(r"^cursor(?:[-_\s/].*)?$", re.IGNORECASE), "cursor"),
     (re.compile(r"^antigravity(?:[-_\s/].*)?$", re.IGNORECASE), "antigravity"),
+    (re.compile(r"^scheduler(?:[-_\s/].*)?$", re.IGNORECASE), "scheduler"),
 )
 _GENERIC_CLIENT_NAMES = frozenset({"mcp client", "mcp-client", "unknown", "client", "default"})
 
@@ -154,6 +155,7 @@ _FEEDBACK_MIGRATIONS = (
     ("source_agent", "TEXT"),
     ("source_channel", "TEXT"),
     ("event_origin", "TEXT"),
+    ("updated_at", "REAL"),
 )
 _IMPRESSION_MIGRATIONS = (
     ("exposure_kind", "TEXT NOT NULL DEFAULT 'primary'"),
@@ -164,6 +166,8 @@ _MAX_POOL_IMPRESSION_ROWS = 400
 _MAX_BATCH_ROWS = 500
 _MAX_EXPOSURE_EVENT_ROWS = 4000
 _MAX_SONG_ENTITY_ROWS = 5000
+_MAX_METADATA_CACHE_ROWS = 15000
+_MAX_LISTENING_ROWS = 50000
 _MAX_SESSION_ROWS = 300
 
 _STATE_SCHEMA = """
@@ -222,7 +226,8 @@ _STATE_SCHEMA = """
         impression_id TEXT,
         source_agent TEXT,
         source_channel TEXT,
-        event_origin TEXT
+        event_origin TEXT,
+        updated_at REAL
     );
     CREATE INDEX IF NOT EXISTS rec_feedback_owner_time ON rec_feedback(owner, created_at DESC);
     CREATE INDEX IF NOT EXISTS rec_feedback_owner_song ON rec_feedback(owner, song_id);
@@ -236,6 +241,7 @@ _STATE_SCHEMA = """
         PRIMARY KEY (owner, dimension, key)
     );
     CREATE INDEX IF NOT EXISTS rec_bandit_owner ON rec_bandit(owner, dimension);
+    CREATE INDEX IF NOT EXISTS rec_bandit_owner_updated ON rec_bandit(owner, updated_at DESC);
     CREATE TABLE IF NOT EXISTS rec_impressions (
         owner TEXT NOT NULL,
         song_id TEXT NOT NULL,
@@ -252,6 +258,7 @@ _STATE_SCHEMA = """
         PRIMARY KEY (owner, song_id)
     );
     CREATE INDEX IF NOT EXISTS rec_impressions_owner ON rec_impressions(owner, last_shown_at DESC);
+    CREATE INDEX IF NOT EXISTS rec_impressions_owner_kind_time ON rec_impressions(owner, exposure_kind, last_shown_at DESC);
     CREATE TABLE IF NOT EXISTS rec_blocks (
         owner TEXT NOT NULL,
         kind TEXT NOT NULL,
@@ -353,11 +360,44 @@ _STATE_SCHEMA = """
         PRIMARY KEY (owner, arm_id)
     );
     CREATE INDEX IF NOT EXISTS rec_exp_arms_owner_time ON rec_experiment_arms(owner, created_at DESC);
+    CREATE TABLE IF NOT EXISTS song_metadata_cache (
+        song_id TEXT PRIMARY KEY,
+        styles_json TEXT,
+        tags_json TEXT,
+        language TEXT,
+        bpm INTEGER,
+        has_wiki INTEGER NOT NULL DEFAULT 1,
+        updated_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS song_metadata_cache_updated ON song_metadata_cache(updated_at DESC);
 """
+
+_BANDIT_LANG_ALIASES = {
+    "华语": "华语", "国语": "华语", "中文": "华语", "普通话": "华语", "汉语": "华语",
+    "mandarin": "华语", "chinese": "华语", "c-pop": "华语", "cpop": "华语",
+    "粤语": "粤语", "广东话": "粤语", "cantonese": "粤语",
+    "日语": "日语", "日本": "日语", "日文": "日语", "japanese": "日语", "j-pop": "日语", "jpop": "日语",
+    "英语": "英语", "英文": "英语", "欧美": "英语", "english": "英语",
+    "韩语": "韩语", "韩文": "韩语", "韩国": "韩语", "korean": "韩语", "k-pop": "韩语", "kpop": "韩语",
+    "纯音乐": "纯音乐", "器乐": "纯音乐", "无词": "纯音乐", "instrumental": "纯音乐",
+}
 
 
 def _norm_key(value):
     return " ".join(value.strip().split()).casefold() if isinstance(value, str) and value.strip() else ""
+
+
+def _norm_bandit_dim_key(dimension, value):
+    norm = _norm_key(value)
+    if not norm:
+        return ""
+    if dimension == "language":
+        if norm in _BANDIT_LANG_ALIASES:
+            return _BANDIT_LANG_ALIASES[norm]
+        for token in re.split(r"[/,、;\s|]+", norm):
+            if token in _BANDIT_LANG_ALIASES:
+                return _BANDIT_LANG_ALIASES[token]
+    return norm
 
 
 def _norm_list(values):
@@ -433,19 +473,27 @@ class MusicState:
     """Own the state file without storing NetEase credentials."""
 
     def __init__(self, path):
-        self.path = os.path.abspath(os.path.expanduser(path))
+        self.path = os.path.expanduser(path)
+        if os.path.islink(self.path):
+            raise OSError("Refusing symlink SQLite path")
+        self.path = os.path.abspath(self.path)
         self.initialized = False
         self.lock = threading.Lock()
+        self._play_writes = 0
 
     def _prepare(self):
         with self.lock:
+            if os.path.islink(self.path):
+                raise OSError("Refusing symlink SQLite path")
             if self.initialized and os.path.isfile(self.path):
                 return
             os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
             try:
-                descriptor = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                descriptor = os.open(self.path, open_flags, 0o600)
             except FileExistsError:
-                pass
+                if os.path.islink(self.path):
+                    raise OSError("Refusing symlink SQLite path") from None
             else:
                 os.close(descriptor)
             with closing(sqlite3.connect(self.path, timeout=15)) as conn:
@@ -567,6 +615,19 @@ class MusicState:
                         "CREATE INDEX IF NOT EXISTS song_entities_updated ON song_entities(updated_at DESC)"
                     )
                     conn.execute(
+                        "UPDATE rec_feedback SET updated_at = created_at WHERE updated_at IS NULL"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS rec_feedback_owner_updated ON rec_feedback(owner, updated_at DESC)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS rec_impressions_owner_kind_time "
+                        "ON rec_impressions(owner, exposure_kind, last_shown_at DESC)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS rec_bandit_owner_updated ON rec_bandit(owner, updated_at DESC)"
+                    )
+                    conn.execute(
                         "CREATE INDEX IF NOT EXISTS rec_exposure_owner_batch ON rec_exposure_events(owner, batch_id)"
                     )
             self.initialized = True
@@ -601,12 +662,23 @@ class MusicState:
             yield conn
 
     def record_play(self, owner, event_id, song_id, started_at, seconds):
+        owner_s = str(owner)
         with self.connect(immediate=True) as conn:
             conn.execute("""
                 INSERT INTO listening (owner, event_id, song_id, started_at, seconds)
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT (owner, event_id) DO UPDATE SET seconds = max(seconds, excluded.seconds)
-            """, (str(owner), event_id, str(song_id), started_at, seconds))
+            """, (owner_s, event_id, str(song_id), started_at, seconds))
+            self._play_writes += 1
+            if self._play_writes % 64 == 0:
+                cnt = conn.execute("SELECT COUNT(*) FROM listening WHERE owner = ?", (owner_s,)).fetchone()[0]
+                if cnt > _MAX_LISTENING_ROWS:
+                    conn.execute("""
+                        DELETE FROM listening WHERE owner = ? AND event_id NOT IN (
+                            SELECT event_id FROM listening WHERE owner = ?
+                            ORDER BY started_at DESC, event_id DESC LIMIT ?
+                        )
+                    """, (owner_s, owner_s, _MAX_LISTENING_ROWS))
 
     def recent_plays(self, owner, start, end, limit=12000):
         with self.connect(create=False) as conn:
@@ -627,9 +699,11 @@ class MusicState:
             if conn is None:
                 return [], False
             rows = conn.execute("""
-                SELECT DISTINCT song_id FROM listening
-                WHERE owner = ? AND seconds > 0
-                ORDER BY song_id LIMIT ?
+                SELECT song_id FROM listening
+                WHERE owner = ? AND seconds > 0 AND song_id GLOB '[0-9]*'
+                GROUP BY song_id
+                ORDER BY MAX(started_at) DESC, song_id DESC
+                LIMIT ?
             """, (str(owner), limit + 1)).fetchall()
         return [int(row[0]) for row in rows[:limit]], len(rows) > limit
 
@@ -744,7 +818,7 @@ class MusicState:
         return None
 
     def _update_bandit_conn(self, conn, owner, dimension, key, delta, now):
-        norm = _norm_key(key)
+        norm = _norm_bandit_dim_key(dimension, key)
         if not norm or not delta or dimension not in BANDIT_HALF_LIVES:
             return None
         row = conn.execute(
@@ -823,7 +897,8 @@ class MusicState:
                         reason_tags=(), language=None, decade=None, sources=(), weight=None,
                         rating=None, scope=None, origin="explicit", explicit_dims=(),
                         note=None, idempotency_key=None, request_id=None, impression_id=None,
-                        source_agent=None, source_channel=None, event_origin=None, now=None):
+                        source_agent=None, source_channel=None, event_origin=None, now=None,
+                        _conn=None, _defer_maintenance=False):
         if action not in FEEDBACK_WEIGHTS:
             raise ValueError(f"Unsupported feedback action: {action}")
         owner = str(owner)
@@ -853,7 +928,15 @@ class MusicState:
             else "full"
         )
 
-        with self.connect(immediate=True) as conn:
+        @contextmanager
+        def _use_conn():
+            if _conn is not None:
+                yield _conn
+            else:
+                with self.connect(immediate=True) as c:
+                    yield c
+
+        with _use_conn() as conn:
             imp_artists, imp_styles, imp_moods, imp_sources = [], [], [], []
             imp_lang, imp_decade = None, None
             prev_converted = 0
@@ -899,7 +982,8 @@ class MusicState:
                     initial_converted=(2 if action == "audition" else 0),
                     exposure_kind="primary",
                 )
-                self._trim_impressions_conn(conn, owner)
+                if not _defer_maintenance:
+                    self._trim_impressions_conn(conn, owner)
                 target_stage = "played" if action == "audition" else action
                 linked_imp_id = self._advance_exposure_stage_conn(
                     conn, owner, stage=target_stage, now=now,
@@ -1035,6 +1119,10 @@ class MusicState:
                                  (owner, song_key))
                     conn.execute("DELETE FROM rec_bandit WHERE owner = ? AND dimension = 'song' AND key = ?",
                                  (owner, song_key))
+                    conn.execute(
+                        "UPDATE rec_impressions SET converted = 0 WHERE owner = ? AND song_id = ? AND converted = -1",
+                        (owner, song_key),
+                    )
                 for artist in _norm_list(artists):
                     norm_artist = _norm_key(artist)
                     conn.execute("DELETE FROM rec_blocks WHERE owner = ? AND kind = 'artist' AND value = ?",
@@ -1042,6 +1130,11 @@ class MusicState:
                     conn.execute("DELETE FROM rec_bandit WHERE owner = ? AND dimension = 'artist' AND key = ?",
                                  (owner, norm_artist))
             else:
+                if origin == "explicit" and effective_weight > 0 and song_key is not None:
+                    conn.execute(
+                        "DELETE FROM rec_blocks WHERE owner = ? AND kind = 'song' AND value = ?",
+                        (owner, song_key),
+                    )
                 if action == "block_song" and song_key is not None:
                     conn.execute("""
                         INSERT INTO rec_blocks (owner, kind, value, created_at, note)
@@ -1087,13 +1180,35 @@ class MusicState:
             applied_weight = effective_weight
             if revised_row_id is not None:
                 prev_row = conn.execute(
-                    "SELECT action, song_id, artist, artists_json FROM rec_feedback WHERE owner = ? AND id = ?",
+                    "SELECT action, song_id, artist, style, mood, language, decade, source, "
+                    "artists_json, styles_json, moods_json, sources_json, explicit_dims_json "
+                    "FROM rec_feedback WHERE owner = ? AND id = ?",
                     (owner, revised_row_id),
                 ).fetchone()
+                if prev_row is not None:
+                    prev_artists = _json_list(prev_row["artists_json"]) or ([prev_row["artist"]] if prev_row["artist"] else [])
+                    prev_styles = _json_list(prev_row["styles_json"]) or ([prev_row["style"]] if prev_row["style"] else [])
+                    prev_moods = _json_list(prev_row["moods_json"]) or ([prev_row["mood"]] if prev_row["mood"] else [])
+                    prev_sources = _json_list(prev_row["sources_json"]) or ([prev_row["source"]] if prev_row["source"] else [])
+                    prev_explicit = _json_list(prev_row["explicit_dims_json"])
+                    stored_artists = _norm_list(stored_artists + prev_artists)
+                    merged_styles = _norm_list(merged_styles + prev_styles)
+                    merged_moods = _norm_list(merged_moods + prev_moods)
+                    merged_sources = _norm_list(merged_sources + prev_sources)
+                    clean_explicit = sorted(set(clean_explicit) | set(prev_explicit))
+                    merged_lang = merged_lang or prev_row["language"]
+                    merged_decade = merged_decade or prev_row["decade"]
+                    if not clean_channel and merged_sources:
+                        clean_channel = merged_sources[0]
+                    artists_json = json.dumps(stored_artists, ensure_ascii=False) if stored_artists else None
+                    styles_json = json.dumps(merged_styles, ensure_ascii=False) if merged_styles else None
+                    moods_json = json.dumps(merged_moods, ensure_ascii=False) if merged_moods else None
+                    sources_json = json.dumps(merged_sources, ensure_ascii=False) if merged_sources else None
+                    explicit_json = json.dumps(clean_explicit, ensure_ascii=False) if clean_explicit else None
                 feedback_id = revised_row_id
                 conn.execute("""
                     UPDATE rec_feedback SET
-                        created_at = ?, action = ?, artist = ?, style = ?, mood = ?,
+                        created_at = ?, updated_at = ?, action = ?, artist = ?, style = ?, mood = ?,
                         language = ?, decade = ?, source = ?, weight = ?, note = ?,
                         rating = ?, reason_tags = ?, scope = ?,
                         artists_json = ?, styles_json = ?, moods_json = ?,
@@ -1106,7 +1221,7 @@ class MusicState:
                         event_origin = COALESCE(?, event_origin)
                     WHERE id = ?
                 """, (
-                    now, action,
+                    now, now, action,
                     stored_artists[0] if stored_artists else None,
                     merged_styles[0] if merged_styles else None,
                     merged_moods[0] if merged_moods else None,
@@ -1119,7 +1234,8 @@ class MusicState:
                 ))
                 if prev_row is not None:
                     self._sync_block_removal_conn(conn, owner, prev_row, new_action=action)
-                self._rebuild_bandit_conn(conn, owner, now=now)
+                if not _defer_maintenance:
+                    self._rebuild_bandit_conn(conn, owner, now=now)
             else:
                 if action != "unblock" and effective_weight != 0.0:
                     if origin == "explicit" and effective_weight < 0 and prev_converted == 1:
@@ -1148,13 +1264,13 @@ class MusicState:
                             )
                 cur = conn.execute("""
                     INSERT INTO rec_feedback
-                        (owner, created_at, action, song_id, artist, style, mood, language, decade, source,
+                        (owner, created_at, updated_at, action, song_id, artist, style, mood, language, decade, source,
                          weight, note, rating, reason_tags, scope, origin,
                          artists_json, styles_json, moods_json, sources_json, explicit_dims_json,
                          idempotency_key, request_id, impression_id, source_agent, source_channel, event_origin)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
-                    owner, now, action, song_key,
+                    owner, now, now, action, song_key,
                     stored_artists[0] if stored_artists else None,
                     merged_styles[0] if merged_styles else None,
                     merged_moods[0] if merged_moods else None,
@@ -1165,16 +1281,8 @@ class MusicState:
                     clean_idem, clean_req_id, linked_imp_id, clean_agent, clean_channel, eff_event_origin,
                 ))
                 feedback_id = cur.lastrowid
-            conn.execute("""
-                DELETE FROM rec_feedback WHERE owner = ? AND id NOT IN (
-                    SELECT id FROM rec_feedback WHERE owner = ? ORDER BY created_at DESC, id DESC LIMIT ?
-                )
-            """, (owner, owner, _MAX_FEEDBACK_ROWS))
-            conn.execute("""
-                DELETE FROM rec_bandit WHERE owner = ? AND rowid NOT IN (
-                    SELECT rowid FROM rec_bandit WHERE owner = ? ORDER BY updated_at DESC LIMIT 4000
-                )
-            """, (owner, owner))
+            if not _defer_maintenance:
+                self._trim_feedback_and_bandit_conn(conn, owner)
             total = conn.execute("SELECT COUNT(*) FROM rec_feedback WHERE owner = ?", (owner,)).fetchone()[0]
         res = {
             "feedback_id": feedback_id,
@@ -1205,45 +1313,75 @@ class MusicState:
         return res
 
     @staticmethod
+    def _trim_feedback_and_bandit_conn(conn, owner):
+        conn.execute("""
+            DELETE FROM rec_feedback WHERE owner = ? AND id NOT IN (
+                SELECT id FROM rec_feedback WHERE owner = ? ORDER BY created_at DESC, id DESC LIMIT ?
+            )
+        """, (owner, owner, _MAX_FEEDBACK_ROWS))
+        conn.execute("""
+            DELETE FROM rec_bandit WHERE owner = ? AND rowid NOT IN (
+                SELECT rowid FROM rec_bandit WHERE owner = ? ORDER BY updated_at DESC LIMIT 4000
+            )
+        """, (owner, owner))
+
+    def finalize_feedback_batch_conn(self, conn, owner, *, need_rebuild=False, trim_impressions=False, now=None):
+        owner_s = str(owner)
+        if need_rebuild:
+            self._rebuild_bandit_conn(conn, owner_s, now=now)
+        if trim_impressions:
+            self._trim_impressions_conn(conn, owner_s)
+        self._trim_feedback_and_bandit_conn(conn, owner_s)
+        return conn.execute("SELECT COUNT(*) FROM rec_feedback WHERE owner = ?", (owner_s,)).fetchone()[0]
+
+    @staticmethod
     def _sync_block_removal_conn(conn, owner, old_row, *, new_action=None):
-        """Remove song/artist entries from rec_blocks if a block feedback row was deleted or changed."""
+        """Remove song/artist entries from rec_blocks when the latest explicit action is no longer a block."""
         old_action = old_row["action"]
         if old_action == "block_song" and new_action != "block_song" and old_row["song_id"]:
-            still_blocked = conn.execute(
-                "SELECT 1 FROM rec_feedback WHERE owner = ? AND action = 'block_song' AND song_id = ? LIMIT 1",
+            latest_song = conn.execute(
+                "SELECT action FROM rec_feedback WHERE owner = ? AND origin = 'explicit' AND song_id = ? "
+                "AND action NOT IN ('delivered', 'impression', 'audition') "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
                 (owner, old_row["song_id"]),
             ).fetchone()
-            if not still_blocked:
+            if not (latest_song and latest_song["action"] == "block_song"):
                 conn.execute(
                     "DELETE FROM rec_blocks WHERE owner = ? AND kind = 'song' AND value = ?",
                     (owner, old_row["song_id"]),
                 )
         if old_action == "block_artist" and new_action != "block_artist":
             old_artists = _json_list(old_row["artists_json"]) or ([old_row["artist"]] if old_row["artist"] else [])
-            for art in old_artists:
-                norm_art = _norm_key(art)
-                if not norm_art:
-                    continue
+            if old_artists:
                 rem_rows = conn.execute(
-                    "SELECT artist, artists_json FROM rec_feedback WHERE owner = ? AND action = 'block_artist'",
+                    "SELECT action, artist, artists_json FROM rec_feedback "
+                    "WHERE owner = ? AND action IN ('block_artist', 'unblock') "
+                    "ORDER BY created_at ASC, id ASC",
                     (owner,),
                 ).fetchall()
-                still_blocked = any(
-                    norm_art in {_norm_key(a) for a in (_json_list(r["artists_json"]) or ([r["artist"]] if r["artist"] else []))}
-                    for r in rem_rows
-                )
-                if not still_blocked:
-                    conn.execute(
-                        "DELETE FROM rec_blocks WHERE owner = ? AND kind = 'artist' AND value = ?",
-                        (owner, norm_art),
-                    )
+                active_blocked_artists = set()
+                for r in rem_rows:
+                    r_arts = {_norm_key(a) for a in (_json_list(r["artists_json"]) or ([r["artist"]] if r["artist"] else []))}
+                    r_arts.discard("")
+                    if r["action"] == "block_artist":
+                        active_blocked_artists |= r_arts
+                    else:
+                        active_blocked_artists -= r_arts
+                for art in old_artists:
+                    norm_art = _norm_key(art)
+                    if norm_art and norm_art not in active_blocked_artists:
+                        conn.execute(
+                            "DELETE FROM rec_blocks WHERE owner = ? AND kind = 'artist' AND value = ?",
+                            (owner, norm_art),
+                        )
 
     def _rebuild_bandit_conn(self, conn, owner, *, now=None):
         """Deterministically recompute rec_bandit and feedback-driven impression states from rec_feedback."""
         owner = str(owner)
         conn.execute("DELETE FROM rec_bandit WHERE owner = ?", (owner,))
+        # Preserve converted = 2 (neutral audition) since audition calls do not write rec_feedback rows.
         conn.execute(
-            "UPDATE rec_impressions SET converted = 0 WHERE owner = ? AND converted IN (1, -1, 2)",
+            "UPDATE rec_impressions SET converted = 0 WHERE owner = ? AND converted IN (1, -1)",
             (owner,),
         )
         imp_meta = {}
@@ -1270,6 +1408,10 @@ class MusicState:
                 if song_key is not None:
                     conn.execute("DELETE FROM rec_bandit WHERE owner = ? AND dimension = 'song' AND key = ?",
                                  (owner, song_key))
+                    conn.execute(
+                        "UPDATE rec_impressions SET converted = 0 WHERE owner = ? AND song_id = ? AND converted = -1",
+                        (owner, song_key),
+                    )
                 for artist in (_json_list(row["artists_json"]) or ([row["artist"]] if row["artist"] else [])):
                     conn.execute("DELETE FROM rec_bandit WHERE owner = ? AND dimension = 'artist' AND key = ?",
                                  (owner, _norm_key(artist)))
@@ -1444,9 +1586,10 @@ class MusicState:
         now = float(time.time() if now is None else now)
         with self.connect(immediate=True) as conn:
             for item in items:
+                init_conv = int(item.get("initial_converted") or 0)
                 self._upsert_impression_conn(
                     conn, owner, item, now=now, dedupe_window=dedupe_window,
-                    initial_converted=0, exposure_kind=exposure_kind,
+                    initial_converted=init_conv, exposure_kind=exposure_kind,
                 )
             self._trim_impressions_conn(conn, owner)
 
@@ -1507,11 +1650,19 @@ class MusicState:
                 ).fetchall()
             }
             listening_by_song = {}
-            for lr in conn.execute(
-                "SELECT song_id, started_at, seconds FROM listening WHERE owner = ?",
-                (owner,),
-            ).fetchall():
-                listening_by_song.setdefault(lr["song_id"], []).append((float(lr["started_at"]), float(lr["seconds"])))
+            pending_song_ids = list({r["song_id"] for r in pending if r["song_id"]})
+            min_shown_cutoff = min(float(r["last_shown_at"]) for r in pending) - 60.0
+            for start_idx in range(0, len(pending_song_ids), 400):
+                chunk_ids = pending_song_ids[start_idx:start_idx + 400]
+                placeholders = ",".join("?" for _ in chunk_ids)
+                for lr in conn.execute(
+                    f"SELECT song_id, started_at, seconds FROM listening "
+                    f"WHERE owner = ? AND started_at >= ? AND song_id IN ({placeholders})",
+                    [owner, min_shown_cutoff, *chunk_ids],
+                ).fetchall():
+                    listening_by_song.setdefault(lr["song_id"], []).append(
+                        (float(lr["started_at"]), float(lr["seconds"]))
+                    )
             inserted_implicit = False
             for row in pending:
                 sid = row["song_id"]
@@ -1564,12 +1715,12 @@ class MusicState:
                         req_id = req_row["request_id"] if req_row else None
                     conn.execute("""
                         INSERT INTO rec_feedback
-                            (owner, created_at, action, song_id, artist, style, mood, language, decade, source,
+                            (owner, created_at, updated_at, action, song_id, artist, style, mood, language, decade, source,
                              weight, note, scope, origin, artists_json, styles_json, moods_json, sources_json,
                              request_id, impression_id, source_channel, event_origin)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'full', 'implicit', ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'full', 'implicit', ?, ?, ?, ?, ?, ?, ?, ?)
                     """, (
-                        owner, now, imp_action, sid,
+                        owner, now, now, imp_action, sid,
                         artists[0] if artists else None,
                         styles[0] if styles else None,
                         moods[0] if moods else None,
@@ -1611,12 +1762,12 @@ class MusicState:
                         req_id = req_row["request_id"] if req_row else None
                     conn.execute("""
                         INSERT INTO rec_feedback
-                            (owner, created_at, action, song_id, artist, style, mood, language, decade, source,
+                            (owner, created_at, updated_at, action, song_id, artist, style, mood, language, decade, source,
                              weight, note, scope, origin, artists_json, styles_json, moods_json, sources_json,
                              request_id, impression_id, source_channel, event_origin)
-                        VALUES (?, ?, 'skip', ?, ?, ?, ?, ?, ?, ?, -0.5, NULL, 'vibe', 'implicit', ?, ?, ?, ?, ?, ?, ?, 'user_skip')
+                        VALUES (?, ?, ?, 'skip', ?, ?, ?, ?, ?, ?, ?, -0.5, NULL, 'vibe', 'implicit', ?, ?, ?, ?, ?, ?, ?, 'user_skip')
                     """, (
-                        owner, now, sid,
+                        owner, now, now, sid,
                         artists[0] if artists else None,
                         styles[0] if styles else None,
                         moods[0] if moods else None,
@@ -1660,7 +1811,7 @@ class MusicState:
         seen_events = 0
 
         def get_aff(dim, key, ts):
-            norm = _norm_key(key)
+            norm = _norm_bandit_dim_key(dim, key)
             entry = sim[dim].get(norm)
             if not entry:
                 return None
@@ -1668,7 +1819,7 @@ class MusicState:
             return 2.0 * (a / (a + b)) - 1.0
 
         def update_sim(dim, key, delta, ts):
-            norm = _norm_key(key)
+            norm = _norm_bandit_dim_key(dim, key)
             if not norm or not delta:
                 return
             entry = sim[dim].get(norm)
@@ -1777,6 +1928,7 @@ class MusicState:
             "memory_sync": {
                 "last_feedback_id": None,
                 "last_feedback_at": None,
+                "last_updated_at": None,
                 "last_batch_at": None,
                 "last_active_agent": None,
                 "total_feedback_events": 0,
@@ -1880,6 +2032,7 @@ class MusicState:
                 "SELECT COUNT(*) AS total, "
                 "MAX(id) AS last_id, "
                 "MAX(created_at) AS last_at, "
+                "MAX(COALESCE(updated_at, created_at)) AS last_updated_at, "
                 "SUM(CASE WHEN origin = 'explicit' AND action NOT IN ('unblock', 'delivered', 'impression', 'audition') THEN 1 ELSE 0 END) AS exp, "
                 "SUM(CASE WHEN origin != 'explicit' THEN 1 ELSE 0 END) AS imp, "
                 "SUM(CASE WHEN weight > 0 THEN 1 ELSE 0 END) AS pos, "
@@ -2123,6 +2276,7 @@ class MusicState:
             "memory_sync": {
                 "last_feedback_id": int(stats_row["last_id"]) if stats_row["last_id"] is not None else None,
                 "last_feedback_at": float(stats_row["last_at"]) if stats_row["last_at"] is not None else None,
+                "last_updated_at": float(stats_row["last_updated_at"]) if stats_row["last_updated_at"] is not None else None,
                 "last_batch_at": last_batch_at,
                 "last_active_agent": last_active_agent,
                 "total_feedback_events": total_fb,
@@ -2215,7 +2369,7 @@ class MusicState:
             if conn is None:
                 raise ValueError(f"Feedback {feedback_id} not found")
             row = conn.execute(
-                "SELECT id, action, rating, scope, weight, reason_tags, note, song_id, artist, artists_json "
+                "SELECT id, action, rating, scope, weight, reason_tags, note, song_id, artist, artists_json, event_origin "
                 "FROM rec_feedback WHERE owner = ? AND id = ?",
                 (owner, int(feedback_id)),
             ).fetchone()
@@ -2226,23 +2380,69 @@ class MusicState:
                 self._sync_block_removal_conn(conn, owner, row, new_action=None)
                 rebuilt = self._rebuild_bandit_conn(conn, owner, now=now)
                 return {"status": "deleted", "feedback_id": int(feedback_id), "rebuilt_events": rebuilt}
-            new_action = action if action is not None else row["action"]
+            action_to_rating = {"love": 5, "like": 4, "okay": 3, "dislike": 2, "veto": 1}
+            if rating is not None:
+                if isinstance(rating, bool) or not isinstance(rating, int) or rating not in RATING_TO_ACTION:
+                    raise ValueError(f"Unsupported feedback rating: {rating}")
+                new_rating = rating
+            elif action is not None:
+                new_rating = action_to_rating.get(action)
+            else:
+                new_rating = row["rating"]
+            if action is not None:
+                new_action = action
+            elif rating is not None:
+                new_action = RATING_TO_ACTION[new_rating]
+            else:
+                new_action = row["action"]
             if new_action not in FEEDBACK_WEIGHTS:
                 raise ValueError(f"Unsupported feedback action: {new_action}")
-            new_rating = rating if rating is not None else row["rating"]
-            new_scope = scope if scope in _SCOPE_MULTIPLIERS else (row["scope"] or "full")
-            new_weight = float(FEEDBACK_WEIGHTS[new_action]) if action is not None else float(row["weight"] or 0.0)
+            if action is not None or rating is not None:
+                new_weight = float(FEEDBACK_WEIGHTS[new_action])
+                if row["event_origin"] in ("playlist_rotation", "system_cleanup") and new_weight < 0:
+                    new_weight = 0.0
+            else:
+                new_weight = float(row["weight"] or 0.0)
+            if scope is not None:
+                if scope not in _SCOPE_MULTIPLIERS:
+                    raise ValueError(f"Unsupported feedback scope: {scope}")
+                new_scope = scope
+            else:
+                old_weight = float(row["weight"] or 0.0)
+                if (new_weight < 0) != (old_weight < 0):
+                    new_scope = (
+                        "vibe" if (new_weight < 0 and row["song_id"] and new_action != "block_artist")
+                        else "full"
+                    )
+                else:
+                    new_scope = row["scope"] or "full"
             new_tags = _norm_list(reason_tags)[:8] if reason_tags is not None else _json_list(row["reason_tags"])
-            new_note = note.strip()[:300] if isinstance(note, str) and note.strip() else row["note"]
+            if note is not None:
+                new_note = note.strip()[:300] if isinstance(note, str) and note.strip() else None
+            else:
+                new_note = row["note"]
             conn.execute("""
-                UPDATE rec_feedback SET action = ?, rating = ?, scope = ?, weight = ?, reason_tags = ?, note = ?
+                UPDATE rec_feedback
+                SET action = ?, rating = ?, scope = ?, weight = ?, reason_tags = ?, note = ?, updated_at = ?
                 WHERE owner = ? AND id = ?
             """, (
                 new_action, new_rating, new_scope, new_weight,
                 json.dumps(new_tags, ensure_ascii=False) if new_tags else None,
-                new_note, owner, int(feedback_id),
+                new_note, now, owner, int(feedback_id),
             ))
             self._sync_block_removal_conn(conn, owner, row, new_action=new_action)
+            if new_action == "unblock":
+                if row["song_id"]:
+                    conn.execute("DELETE FROM rec_blocks WHERE owner = ? AND kind = 'song' AND value = ?",
+                                 (owner, row["song_id"]))
+                for art in (_json_list(row["artists_json"]) or ([row["artist"]] if row["artist"] else [])):
+                    norm_art = _norm_key(art)
+                    if norm_art:
+                        conn.execute("DELETE FROM rec_blocks WHERE owner = ? AND kind = 'artist' AND value = ?",
+                                     (owner, norm_art))
+            elif new_weight > 0 and row["song_id"]:
+                conn.execute("DELETE FROM rec_blocks WHERE owner = ? AND kind = 'song' AND value = ?",
+                             (owner, row["song_id"]))
             if new_action == "block_song" and row["song_id"]:
                 conn.execute("""
                     INSERT INTO rec_blocks (owner, kind, value, created_at, note)
@@ -2349,6 +2549,19 @@ class MusicState:
                     entry["latest_feedback_action"] = row["action"]
             return out
 
+    @staticmethod
+    def _agent_filter_clause(column, raw_agent, *, exclude=False):
+        if raw_agent is None or (isinstance(raw_agent, str) and not raw_agent.strip()):
+            return None, ()
+        if isinstance(raw_agent, str) and raw_agent.strip().casefold() == "unattributed":
+            return (f"{column} IS NOT NULL" if exclude else f"{column} IS NULL"), ()
+        clean = normalize_agent_name(raw_agent)
+        if clean is None:
+            return ("1 = 1" if exclude else "1 = 0"), ()
+        if exclude:
+            return f"({column} IS NULL OR {column} != ?)", (clean,)
+        return f"{column} = ?", (clean,)
+
     def get_recommendation_history(self, owner, *, since=None, until=None, song_id=None,
                                    request_id=None, batch_id=None, stage=None,
                                    source_agent=None, exclude_source_agent=None,
@@ -2358,8 +2571,11 @@ class MusicState:
         owner = str(owner)
         limit = max(1, min(int(limit), 100))
         offset = max(0, int(offset))
-        clean_agent = normalize_agent_name(source_agent) if source_agent else None
-        clean_excl_agent = normalize_agent_name(exclude_source_agent) if exclude_source_agent else None
+        b_ag_sql, b_ag_args = self._agent_filter_clause("source_agent", source_agent)
+        b_ex_sql, b_ex_args = self._agent_filter_clause("source_agent", exclude_source_agent, exclude=True)
+        e_ag_sql, e_ag_args = self._agent_filter_clause("e.source_agent", source_agent)
+        e_ex_sql, e_ex_args = self._agent_filter_clause("e.source_agent", exclude_source_agent, exclude=True)
+        has_agent_filter = b_ag_sql is not None
         with self.connect(create=False) as conn:
             if conn is None:
                 return {"batches": [], "exposures": [], "total": 0, "has_more": False, "next_offset": None}
@@ -2378,12 +2594,12 @@ class MusicState:
             if batch_id:
                 b_clauses.append("batch_id = ?")
                 b_args.append(str(batch_id))
-            if clean_agent:
-                b_clauses.append("source_agent = ?")
-                b_args.append(clean_agent)
-            if clean_excl_agent:
-                b_clauses.append("(source_agent IS NULL OR source_agent != ?)")
-                b_args.append(clean_excl_agent)
+            if b_ag_sql:
+                b_clauses.append(b_ag_sql)
+                b_args.extend(b_ag_args)
+            if b_ex_sql:
+                b_clauses.append(b_ex_sql)
+                b_args.extend(b_ex_args)
             batch_rows = conn.execute(
                 f"SELECT request_id, batch_id, created_at, algorithm_version, mode, constraints_json, "
                 f"strategy_variant, track_impressions, candidate_count, delivered_count, source_agent "
@@ -2424,12 +2640,12 @@ class MusicState:
             if batch_id:
                 e_clauses.append("e.batch_id = ?")
                 e_args.append(str(batch_id))
-            if clean_agent:
-                e_clauses.append("e.source_agent = ?")
-                e_args.append(clean_agent)
-            if clean_excl_agent:
-                e_clauses.append("(e.source_agent IS NULL OR e.source_agent != ?)")
-                e_args.append(clean_excl_agent)
+            if e_ag_sql:
+                e_clauses.append(e_ag_sql)
+                e_args.extend(e_ag_args)
+            if e_ex_sql:
+                e_clauses.append(e_ex_sql)
+                e_args.extend(e_ex_args)
             if stage:
                 e_clauses.append("e.stage = ?")
                 e_args.append(str(stage))
@@ -2531,7 +2747,7 @@ class MusicState:
 
             # Fallback to legacy pre-v5 rec_impressions if no v5 exposure events match (e.g. historical queries).
             legacy_impressions = []
-            if (total == 0 and not request_id and not batch_id and not clean_agent
+            if (total == 0 and not request_id and not batch_id and not has_agent_filter
                     and (not stage or stage in ("delivered", "impression"))):
                 l_clauses, l_args = ["owner = ?", "exposure_kind = 'primary'"], [owner]
                 if since is not None:
@@ -2584,20 +2800,21 @@ class MusicState:
         }
 
     def get_feedback_history(self, owner, *, since=None, until=None, since_feedback_id=None,
-                             song_id=None, request_id=None, impression_id=None, action=None,
-                             origin=None, event_origin=None, source_agent=None,
+                             since_updated_at=None, song_id=None, request_id=None, impression_id=None,
+                             action=None, origin=None, event_origin=None, source_agent=None,
                              exclude_source_agent=None, limit=30, offset=0):
         """Return paginated full audit rows from rec_feedback with cursor sync & cached song titles."""
         owner = str(owner)
         limit = max(1, min(int(limit), 100))
         offset = max(0, int(offset))
-        clean_agent = normalize_agent_name(source_agent) if source_agent else None
-        clean_excl_agent = normalize_agent_name(exclude_source_agent) if exclude_source_agent else None
+        f_ag_sql, f_ag_args = self._agent_filter_clause("source_agent", source_agent)
+        f_ex_sql, f_ex_args = self._agent_filter_clause("source_agent", exclude_source_agent, exclude=True)
         with self.connect(create=False) as conn:
             if conn is None:
                 return {
                     "items": [], "total": 0, "limit": limit, "offset": offset,
                     "has_more": False, "next_offset": None, "latest_feedback_id": None,
+                    "latest_updated_at": None,
                 }
             clauses, args = ["owner = ?"], [owner]
             if since is not None:
@@ -2609,6 +2826,9 @@ class MusicState:
             if since_feedback_id is not None:
                 clauses.append("id > ?")
                 args.append(int(since_feedback_id))
+            if since_updated_at is not None:
+                clauses.append("COALESCE(updated_at, created_at) > ?")
+                args.append(float(since_updated_at))
             if song_id is not None:
                 clauses.append("song_id = ?")
                 args.append(str(song_id))
@@ -2627,22 +2847,30 @@ class MusicState:
             if event_origin:
                 clauses.append("event_origin = ?")
                 args.append(str(event_origin))
-            if clean_agent:
-                clauses.append("source_agent = ?")
-                args.append(clean_agent)
-            if clean_excl_agent:
-                clauses.append("(source_agent IS NULL OR source_agent != ?)")
-                args.append(clean_excl_agent)
+            if f_ag_sql:
+                clauses.append(f_ag_sql)
+                args.extend(f_ag_args)
+            if f_ex_sql:
+                clauses.append(f_ex_sql)
+                args.extend(f_ex_args)
 
             where_sql = " AND ".join(clauses)
             total = conn.execute(f"SELECT COUNT(*) FROM rec_feedback WHERE {where_sql}", args).fetchone()[0]
             latest_id_row = conn.execute(
-                "SELECT MAX(id) AS latest_id FROM rec_feedback WHERE owner = ?", (owner,),
+                "SELECT MAX(id) AS latest_id, MAX(COALESCE(updated_at, created_at)) AS latest_upd "
+                "FROM rec_feedback WHERE owner = ?",
+                (owner,),
             ).fetchone()
             latest_feedback_id = int(latest_id_row["latest_id"]) if (latest_id_row and latest_id_row["latest_id"] is not None) else None
-            order_sql = "ORDER BY id ASC" if since_feedback_id is not None else "ORDER BY created_at DESC, id DESC"
+            latest_updated_at = float(latest_id_row["latest_upd"]) if (latest_id_row and latest_id_row["latest_upd"] is not None) else None
+            if since_feedback_id is not None:
+                order_sql = "ORDER BY id ASC"
+            elif since_updated_at is not None:
+                order_sql = "ORDER BY COALESCE(updated_at, created_at) ASC, id ASC"
+            else:
+                order_sql = "ORDER BY created_at DESC, id DESC"
             rows = conn.execute(
-                f"SELECT id, created_at, action, song_id, artist, style, mood, language, decade, source, "
+                f"SELECT id, created_at, updated_at, action, song_id, artist, style, mood, language, decade, source, "
                 f"weight, note, rating, reason_tags, scope, origin, artists_json, styles_json, moods_json, "
                 f"sources_json, request_id, impression_id, source_agent, source_channel, event_origin "
                 f"FROM rec_feedback WHERE {where_sql} {order_sql} LIMIT ? OFFSET ?",
@@ -2678,6 +2906,7 @@ class MusicState:
                 "source_agent": r["source_agent"],
                 "source_channel": r["source_channel"] or r["source"],
                 "created_at": float(r["created_at"]),
+                "updated_at": float(r["updated_at"]) if r["updated_at"] is not None else float(r["created_at"]),
                 "origin": r["origin"],
                 "event_origin": ev_origin,
                 "artists": artists_out,
@@ -2702,6 +2931,7 @@ class MusicState:
             "has_more": has_more,
             "next_offset": (offset + len(items)) if has_more else None,
             "latest_feedback_id": latest_feedback_id,
+            "latest_updated_at": latest_updated_at,
         }
 
     def upsert_song_entities(self, entities, *, now=None):
@@ -2723,9 +2953,9 @@ class MusicState:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (song_id) DO UPDATE SET
                         canonical_id = excluded.canonical_id,
-                        title = COALESCE(excluded.title, song_entities.title),
-                        artist = COALESCE(excluded.artist, song_entities.artist),
-                        album = COALESCE(excluded.album, song_entities.album),
+                        title = COALESCE(NULLIF(NULLIF(excluded.title, '?'), ''), song_entities.title),
+                        artist = COALESCE(NULLIF(NULLIF(excluded.artist, '?'), ''), song_entities.artist),
+                        album = COALESCE(NULLIF(NULLIF(excluded.album, '?'), ''), song_entities.album),
                         duration_ms = COALESCE(excluded.duration_ms, song_entities.duration_ms),
                         isrc = COALESCE(excluded.isrc, song_entities.isrc),
                         aliases_json = COALESCE(excluded.aliases_json, song_entities.aliases_json),
@@ -2904,12 +3134,93 @@ class MusicState:
             "next_offset": (offset + len(sessions)) if has_more else None,
         }
 
+    def get_cached_song_metadata(self, song_ids, *, now=None, hit_ttl=14 * 86400.0, empty_ttl=86400.0):
+        """Read unexpired encyclopedia metadata rows from the persistent SQLite L2 cache."""
+        clean_ids = [str(sid) for sid in dict.fromkeys(song_ids or ()) if sid is not None]
+        if not clean_ids:
+            return {}
+        now = float(time.time() if now is None else now)
+        out = {}
+        with self.connect(create=False) as conn:
+            if conn is None:
+                return {}
+            for start in range(0, len(clean_ids), 450):
+                chunk = clean_ids[start:start + 450]
+                placeholders = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"SELECT song_id, styles_json, tags_json, language, bpm, has_wiki, updated_at "
+                    f"FROM song_metadata_cache WHERE song_id IN ({placeholders})",
+                    chunk,
+                ).fetchall():
+                    has_wiki = int(r["has_wiki"] or 0)
+                    ttl = hit_ttl if has_wiki else empty_ttl
+                    if (now - float(r["updated_at"])) >= ttl:
+                        continue
+                    sid = int(r["song_id"]) if str(r["song_id"]).isdigit() else r["song_id"]
+                    if not has_wiki:
+                        out[sid] = {}
+                        continue
+                    info = {}
+                    styles = _json_list(r["styles_json"])
+                    tags = _json_list(r["tags_json"])
+                    if styles:
+                        info["styles"] = styles
+                    if tags:
+                        info["tags"] = tags
+                    if r["language"]:
+                        info["language"] = r["language"]
+                    if type(r["bpm"]) is int and 0 < r["bpm"] <= 400:
+                        info["bpm"] = r["bpm"]
+                    out[sid] = info
+        return out
+
+    def upsert_cached_song_metadata(self, entries, *, now=None):
+        """Persist confirmed (HTTP 200) song encyclopedia lookups to SQLite L2 cache."""
+        rows = [(str(sid), info or {}) for sid, info in (entries or ()) if sid is not None]
+        if not rows:
+            return 0
+        now = float(time.time() if now is None else now)
+        with self.connect(immediate=True) as conn:
+            for sid_str, info in rows:
+                has_wiki = 1 if info else 0
+                styles = info.get("styles")
+                tags = info.get("tags")
+                conn.execute("""
+                    INSERT INTO song_metadata_cache
+                        (song_id, styles_json, tags_json, language, bpm, has_wiki, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (song_id) DO UPDATE SET
+                        styles_json = excluded.styles_json,
+                        tags_json = excluded.tags_json,
+                        language = excluded.language,
+                        bpm = excluded.bpm,
+                        has_wiki = excluded.has_wiki,
+                        updated_at = excluded.updated_at
+                """, (
+                    sid_str,
+                    json.dumps(styles, ensure_ascii=False) if styles else None,
+                    json.dumps(tags, ensure_ascii=False) if tags else None,
+                    info.get("language"),
+                    info.get("bpm") if type(info.get("bpm")) is int else None,
+                    has_wiki,
+                    now,
+                ))
+            cnt = conn.execute("SELECT COUNT(*) FROM song_metadata_cache").fetchone()[0]
+            if cnt > _MAX_METADATA_CACHE_ROWS:
+                conn.execute("""
+                    DELETE FROM song_metadata_cache WHERE song_id NOT IN (
+                        SELECT song_id FROM song_metadata_cache ORDER BY updated_at DESC LIMIT ?
+                    )
+                """, (_MAX_METADATA_CACHE_ROWS,))
+        return len(rows)
+
     def record_experiment_arm(self, owner, *, arm_id, arm_type, final_song_ids,
                               request_id=None, batch_id=None, source_agent=None,
                               candidate_pool_ids=(), rejected=(), rationale=None, now=None):
         """Persist a real experimental arm output (v3_raw, v4_raw, llm_reranked, llm_curated)."""
         owner = str(owner)
         now = float(time.time() if now is None else now)
+        clean_agent = normalize_agent_name(source_agent)
         with self.connect(immediate=True) as conn:
             conn.execute("""
                 INSERT INTO rec_experiment_arms
@@ -2927,7 +3238,7 @@ class MusicState:
                     rationale_json = excluded.rationale_json,
                     created_at = excluded.created_at
             """, (
-                owner, str(arm_id), request_id, batch_id, str(arm_type), source_agent,
+                owner, str(arm_id), request_id, batch_id, str(arm_type), clean_agent,
                 json.dumps([int(x) for x in (candidate_pool_ids or ())]),
                 json.dumps([int(x) for x in (final_song_ids or ())]),
                 json.dumps(list(rejected or ()), ensure_ascii=False),

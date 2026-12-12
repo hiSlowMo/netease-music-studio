@@ -48,12 +48,16 @@ def estimate_key(x, sr=SAMPLE_RATE):
             frame_chroma[:, pc] = m[:, pcs == pc].sum(axis=1)
         norms = frame_chroma.sum(axis=1, keepdims=True)
         chroma += (frame_chroma / np.maximum(norms, 1e-9)).sum(axis=0)
-    if not chroma.any():
+    if not chroma.any() or float(np.std(chroma)) < 1e-9:
         return None, None, 0.0
     scores = []
     for mode, profile in (('major', MAJOR), ('minor', MINOR)):
         for tonic in range(12):
-            scores.append((np.corrcoef(chroma, np.roll(profile, tonic))[0, 1], tonic, mode))
+            corr = float(np.corrcoef(chroma, np.roll(profile, tonic))[0, 1])
+            if np.isfinite(corr):
+                scores.append((corr, tonic, mode))
+    if len(scores) < 2:
+        return None, None, 0.0
     scores.sort(reverse=True)
     best, second = scores[0], scores[1]
     confidence = float(max(0.0, min(1.0, (best[0] - second[0]) * 5 + max(best[0], 0) * 0.5)))
@@ -144,11 +148,12 @@ def brightness(x, sr=SAMPLE_RATE):
 
 def analyse(samples, sr=SAMPLE_RATE):
     """Mono float32 samples -> dict with the five measurements."""
-    x = np.asarray(samples, dtype=np.float32)
+    x = np.array(samples, dtype=np.float32, copy=True)
+    np.nan_to_num(x, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     peak = float(np.abs(x).max()) if len(x) else 0.0
-    if peak < 1e-4:
+    if not np.isfinite(peak) or peak < 1e-4:
         return {'duration_s': len(x) / sr, 'silent': True}
-    x = x / peak
+    x /= np.float32(peak)
     tonic, mode, confidence = estimate_key(x, sr)
     levels, frame_s = frame_levels(x, sr)
     bars, loudest, softest, span = energy_arc(levels)

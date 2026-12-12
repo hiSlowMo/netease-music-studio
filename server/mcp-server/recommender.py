@@ -37,7 +37,7 @@ from music_state import (
     normalize_agent_name,
 )
 
-ALGORITHM_VERSION = "adaptive-mmr-bandit-v4.3"
+ALGORITHM_VERSION = "adaptive-mmr-bandit-v4.4"
 EVIDENCE_LEVELS = frozenset({"compact", "standard", "verbose"})
 STRATEGY_VARIANTS = frozenset({"mcp_raw", "llm_reranked", "llm_curated"})
 
@@ -48,10 +48,12 @@ DISCOVERY_GENRES = (
 
 _LANGUAGE_NORM = {
     "华语": "华语", "国语": "华语", "中文": "华语", "普通话": "华语", "汉语": "华语",
-    "粤语": "粤语", "广东话": "粤语",
-    "日语": "日语", "日本": "日语", "日文": "日语",
-    "英语": "英语", "英文": "英语", "欧美": "英语",
-    "韩语": "韩语", "韩文": "韩语", "韩国": "韩语",
+    "mandarin": "华语", "chinese": "华语", "c-pop": "华语", "cpop": "华语",
+    "粤语": "粤语", "广东话": "粤语", "cantonese": "粤语",
+    "日语": "日语", "日本": "日语", "日文": "日语", "japanese": "日语", "j-pop": "日语", "jpop": "日语",
+    "英语": "英语", "英文": "英语", "欧美": "英语", "english": "英语",
+    "韩语": "韩语", "韩文": "韩语", "韩国": "韩语", "korean": "韩语", "k-pop": "韩语", "kpop": "韩语",
+    "纯音乐": "纯音乐", "器乐": "纯音乐", "无词": "纯音乐", "instrumental": "纯音乐",
 }
 _LANGUAGE_TO_CATEGORY = {
     "华语": "华语",
@@ -73,7 +75,7 @@ _SECONDARY_VERSION_RE = re.compile(
     r"(?:live(?:\s+[^)\]）】]*)?|remaster(?:ed)?(?:\s+\d{4})?|acoustic(?:\s+[^)\]）】]*)?|"
     r"demo(?:\s+[^)\]）】]*)?|remix(?:\s+[^)\]）】]*)?|radio\s*edit|single\s*edit|short\s*edit|dj版?|speed\s*up|"
     r"伴奏|纯伴奏|伴奏版|消音|卡拉\s*ok|instrumental|off\s*vocal|karaoke|"
-    r"现场版?|吉他版|钢琴版|清唱版|纯音乐版?|重制版?|"
+    r"现场版?|吉他版|钢琴版|清唱版|纯音乐版?|重制版?|重置版?|"
     r"explicit|clean|bonus\s*track)"
     r"(?:\s*[\)\]）】]|\s*$)",
     re.IGNORECASE,
@@ -187,14 +189,25 @@ def _norm(text):
     return " ".join(text.strip().split()).casefold() if isinstance(text, str) and text.strip() else ""
 
 
-def _norm_language(lang):
+def _norm_languages(lang):
     clean = _norm(lang)
     if not clean:
-        return ""
+        return []
+    if clean in _LANGUAGE_NORM:
+        return [_LANGUAGE_NORM[clean]]
+    found = []
+    for tok in re.split(r"[/,、;\s|]+", clean):
+        if tok in _LANGUAGE_NORM and _LANGUAGE_NORM[tok] not in found:
+            found.append(_LANGUAGE_NORM[tok])
     for key, canon in _LANGUAGE_NORM.items():
-        if key in clean or clean in key:
-            return canon
-    return clean
+        if len(key) >= 2 and key in clean and canon not in found:
+            found.append(canon)
+    return found or [clean]
+
+
+def _norm_language(lang):
+    langs = _norm_languages(lang)
+    return langs[0] if langs else ""
 
 
 def _is_instrumental_variant(title):
@@ -239,9 +252,13 @@ def invalidate_account_caches():
 def _resolve_account_identity(core):
     """Resolve (uid, verified_owner, has_account_context), preferring verified cookie UID over NETEASE_UID."""
     has_cookie = bool(core._parse_cookie(core.current_cookie()).get("MUSIC_U"))
+    verified_owner = core._verified_playback_uid() if has_cookie else None
+    if verified_owner is not None:
+        return str(verified_owner), verified_owner, True
     raw_uid = core.get_uid()
     has_account_context = bool(raw_uid or has_cookie)
-    verified_owner = core._verified_playback_uid() if has_account_context else None
+    if verified_owner is None and has_account_context and not has_cookie:
+        verified_owner = core._verified_playback_uid()
     uid = str(verified_owner) if verified_owner is not None else raw_uid
     return uid, verified_owner, has_account_context
 
@@ -272,6 +289,8 @@ def _fetch_owned_playlists_cached(core, generation, uid, liked_ids_set):
     with _OWNED_LIBRARY_LOCK:
         cached = _OWNED_LIBRARY_CACHE.get(cache_key)
         if cached and now < cached[0]:
+            _OWNED_LIBRARY_CACHE.pop(cache_key, None)
+            _OWNED_LIBRARY_CACHE[cache_key] = cached
             return cached[1]
     pls_raw = core.netease_weapi('/user/playlist', {'uid': uid, 'limit': 100})
     rows = core._record_list(core._object(pls_raw).get('playlist'), id_key='id')
@@ -286,15 +305,17 @@ def _fetch_owned_playlists_cached(core, generation, uid, liked_ids_set):
     if not owned_pids:
         result = (set(), {}, {}, True)
         with _OWNED_LIBRARY_LOCK:
+            _OWNED_LIBRARY_CACHE.pop(cache_key, None)
             _OWNED_LIBRARY_CACHE[cache_key] = (now + _OWNED_LIBRARY_TTL, result)
-            if len(_OWNED_LIBRARY_CACHE) > 8:
+            while len(_OWNED_LIBRARY_CACHE) > 8:
                 _OWNED_LIBRARY_CACHE.pop(next(iter(_OWNED_LIBRARY_CACHE)))
         return result
 
     cookie, csrf = core._active_cookie_and_csrf()
+    pinned_gen = getattr(core._COOKIE_OVERRIDE, "generation", None)
 
     def _load_one(pid):
-        with core.using_cookie(cookie, csrf):
+        with core.using_cookie(cookie, csrf, generation=pinned_gen):
             detail, err = core._playlist_details(pid)
             return detail if not err and isinstance(detail, dict) else None
 
@@ -340,8 +361,9 @@ def _fetch_owned_playlists_cached(core, generation, uid, liked_ids_set):
 
     result = (owned_ids, owned_songs, owned_song_playlists, True)
     with _OWNED_LIBRARY_LOCK:
+        _OWNED_LIBRARY_CACHE.pop(cache_key, None)
         _OWNED_LIBRARY_CACHE[cache_key] = (now + _OWNED_LIBRARY_TTL, result)
-        if len(_OWNED_LIBRARY_CACHE) > 8:
+        while len(_OWNED_LIBRARY_CACHE) > 8:
             _OWNED_LIBRARY_CACHE.pop(next(iter(_OWNED_LIBRARY_CACHE)))
     return result
 
@@ -349,12 +371,14 @@ def _fetch_owned_playlists_cached(core, generation, uid, liked_ids_set):
 def _fetch_liked_details_cached(core, generation, uid, liked_ids):
     if not liked_ids:
         return {}
-    sample_ids = list(dict.fromkeys(liked_ids))[:450]
+    sample_ids = list(dict.fromkeys(liked_ids))[:1000]
     cache_key = (generation, str(uid), len(sample_ids), tuple(sample_ids[:5]), tuple(sample_ids[-3:]))
     now = time.monotonic()
     with _LIKED_DETAILS_LOCK:
         cached = _LIKED_DETAILS_CACHE.get(cache_key)
         if cached and now < cached[0]:
+            _LIKED_DETAILS_CACHE.pop(cache_key, None)
+            _LIKED_DETAILS_CACHE[cache_key] = cached
             return cached[1]
     details = {}
     for song in core._song_details(sample_ids):
@@ -362,8 +386,9 @@ def _fetch_liked_details_cached(core, generation, uid, liked_ids):
         if sid is not None:
             details[sid] = song
     with _LIKED_DETAILS_LOCK:
+        _LIKED_DETAILS_CACHE.pop(cache_key, None)
         _LIKED_DETAILS_CACHE[cache_key] = (now + _LIKED_DETAILS_TTL, details)
-        if len(_LIKED_DETAILS_CACHE) > 8:
+        while len(_LIKED_DETAILS_CACHE) > 8:
             _LIKED_DETAILS_CACHE.pop(next(iter(_LIKED_DETAILS_CACHE)))
     return details
 
@@ -430,6 +455,7 @@ def _base_channel_score(source, familiar_artist, novelty, confidence=1.0):
         base = 2.25 if familiar_artist else (2.55 + 0.25 * novelty)
     elif source == "llm_candidate":
         base = 2.20 + 0.20 * novelty
+        return base * (0.75 + 0.25 * float(confidence))
     elif source == "private_radar":
         base = 2.15 if familiar_artist else 2.20
     elif source == "personal_fm":
@@ -727,7 +753,12 @@ def _candidate_profile_score(cand, meta, profile, steering, novelty):
 
     req_langs = steering["languages"]
     if req_langs and language:
-        if any(lang.casefold() in language.casefold() or language.casefold() in lang.casefold() for lang in req_langs):
+        cand_langs = set(_norm_languages(language))
+        req_lang_norms = {nl for rl in req_langs for nl in _norm_languages(rl) if nl}
+        if (cand_langs and req_lang_norms and cand_langs.intersection(req_lang_norms)) or any(
+            lang.casefold() in language.casefold() or language.casefold() in lang.casefold()
+            for lang in req_langs
+        ):
             score += 0.65
             hits.append(f"匹配目标语种（{language}）")
         else:
@@ -958,10 +989,14 @@ def _candidate_learned_score(cand, meta, bandit, profile=None):
                 notes.append("命中你此前标注的负向原因标签（已降权）")
 
     lang = meta.get("language")
-    if lang and lang.casefold() in bandit.get("language", {}):
-        aff = bandit["language"][lang.casefold()]["affinity"]
-        pref_evidence["language_affinity"] = round(aff, 4)
-        score += (0.75 if aff < 0 else 0.25) * aff
+    if lang:
+        lang_bandit = bandit.get("language", {})
+        lang_keys = [*_norm_languages(lang), lang.casefold()]
+        lang_affs = [lang_bandit[lk]["affinity"] for lk in dict.fromkeys(lang_keys) if lk in lang_bandit]
+        if lang_affs:
+            aff = sum(lang_affs) / len(lang_affs)
+            pref_evidence["language_affinity"] = round(aff, 4)
+            score += (0.75 if aff < 0 else 0.25) * aff
 
     decade = _song_decade(cand.get("year"))
     if decade and decade.casefold() in bandit.get("decade", {}):
@@ -1444,9 +1479,23 @@ def _related_album_songs_filtered(core, seed, blocked_artists):
     if not eligible:
         return []
     collection_counts = []
-    for album in eligible[:3]:
-        album_id = core._positive_int(album["id"])
-        popularity = core.netease_request(f'/api/album/detail/dynamic?id={album_id}', method="GET")
+    top_eligible = eligible[:3]
+    if len(top_eligible) > 1:
+        cookie, csrf = core._active_cookie_and_csrf()
+        pinned_gen = getattr(core._COOKIE_OVERRIDE, "generation", None)
+
+        def _fetch_alb_dyn(alb):
+            aid = core._positive_int(alb["id"])
+            with core.using_cookie(cookie, csrf, generation=pinned_gen):
+                pop = core.netease_request(f'/api/album/detail/dynamic?id={aid}', method="GET")
+            return alb, pop
+
+        with ThreadPoolExecutor(max_workers=len(top_eligible)) as pool:
+            dyn_rows = list(pool.map(_fetch_alb_dyn, top_eligible))
+    else:
+        alb0 = top_eligible[0]
+        dyn_rows = [(alb0, core.netease_request(f'/api/album/detail/dynamic?id={core._positive_int(alb0["id"])}', method="GET"))]
+    for album, popularity in dyn_rows:
         count = core._object(popularity).get("subCount")
         if core._object(popularity).get("code") == 200 and type(count) is int and count >= 0:
             collection_counts.append((count, album))
@@ -1461,21 +1510,33 @@ def _related_album_songs_filtered(core, seed, blocked_artists):
 
 
 def _focus_artist_tracks(core, focus_artists):
-    out = []
-    for artist_name in focus_artists[:2]:
+    targets = list(focus_artists[:2])
+    if not targets:
+        return []
+    cookie, csrf = core._active_cookie_and_csrf()
+    pinned_gen = getattr(core._COOKIE_OVERRIDE, "generation", None)
+
+    def _load_focus(artist_name):
         clean_artist = _sanitize_text(artist_name, max_len=80)
-        artists, _, error = core._search_results(artist_name, 1, 100, "artists", "artistCount")
-        if error or not artists:
-            continue
-        artist_id = core._positive_int(artists[0].get("id"))
-        if artist_id is None:
-            continue
-        songs_raw = core.netease_request(f'/api/artist/top/song?id={artist_id}', method='GET')
-        if core._object(songs_raw).get("code") != 200:
-            continue
-        songs = core._record_list(core._object(songs_raw).get('songs'), id_key='id') or []
-        for song in songs[:6]:
-            out.append((song, f"来自你指定关注歌手 {clean_artist} 的代表作。", clean_artist))
+        with core.using_cookie(cookie, csrf, generation=pinned_gen):
+            artists, _, error = core._search_results(artist_name, 1, 100, "artists", "artistCount")
+            if error or not artists:
+                return []
+            artist_id = core._positive_int(artists[0].get("id"))
+            if artist_id is None:
+                return []
+            songs_raw = core.netease_request(f'/api/artist/top/song?id={artist_id}', method='GET')
+            if core._object(songs_raw).get("code") != 200:
+                return []
+            songs = core._record_list(core._object(songs_raw).get('songs'), id_key='id') or []
+            return [(song, f"来自你指定关注歌手 {clean_artist} 的代表作。", clean_artist) for song in songs[:6]]
+
+    if len(targets) == 1:
+        return _load_focus(targets[0])
+    out = []
+    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        for rows in pool.map(_load_focus, targets):
+            out.extend(rows)
     return out
 
 
@@ -1517,6 +1578,8 @@ def _parse_timestamp(value, *, name="timestamp"):
         return None, {"error": f"{name} must be a unix timestamp or ISO-8601 date string"}
     if isinstance(value, (int, float)):
         val = float(value)
+        if not math.isfinite(val) or val < 0:
+            return None, {"error": f"{name} must be a non-negative finite unix timestamp"}
         if val > 1e12:
             val /= 1000.0
         return val, None
@@ -1524,13 +1587,18 @@ def _parse_timestamp(value, *, name="timestamp"):
         text = value.strip()
         try:
             val = float(text)
+            if not math.isfinite(val) or val < 0:
+                return None, {"error": f"{name} must be a non-negative finite unix timestamp"}
             return (val / 1000.0 if val > 1e12 else val), None
         except ValueError:
             pass
         try:
             iso = text[:-1] + "+00:00" if text.endswith("Z") else text
-            return datetime.fromisoformat(iso).timestamp(), None
-        except ValueError:
+            ts = datetime.fromisoformat(iso).timestamp()
+            if not math.isfinite(ts) or ts < 0:
+                return None, {"error": f"{name} must be a valid timestamp"}
+            return ts, None
+        except (ValueError, OverflowError, OSError):
             return None, {"error": f"{name} must be a unix timestamp or ISO-8601 date string"}
     return None, {"error": f"{name} must be a unix timestamp or ISO-8601 date string"}
 
@@ -1605,11 +1673,11 @@ def recommend_music(core, params, *, similar_only=False, exclude_ids=(), allow_f
     if type(track_impressions) is not bool:
         return {"error": "track_impressions must be a boolean"}
     mode = params.get("mode", "balanced")
-    if mode not in MODE_DEFAULT_NOVELTY:
+    if not isinstance(mode, str) or mode not in MODE_DEFAULT_NOVELTY:
         return {"error": "mode must be familiar, balanced or explore"}
 
     evidence_level = params.get("evidence_level", "standard")
-    if evidence_level not in EVIDENCE_LEVELS:
+    if not isinstance(evidence_level, str) or evidence_level not in EVIDENCE_LEVELS:
         return {"error": "evidence_level must be compact, standard or verbose"}
 
     include_session_context = params.get("include_session_context", evidence_level != "compact")
@@ -1632,7 +1700,7 @@ def recommend_music(core, params, *, similar_only=False, exclude_ids=(), allow_f
         source_agent = normalize_agent_name(source_agent)
 
     raw_strategy = params.get("strategy_variant")
-    if raw_strategy is not None and raw_strategy not in STRATEGY_VARIANTS:
+    if raw_strategy is not None and (not isinstance(raw_strategy, str) or raw_strategy not in STRATEGY_VARIANTS):
         return {"error": "strategy_variant must be mcp_raw, llm_reranked or llm_curated"}
 
     raw_novelty = params.get("novelty")
@@ -1670,7 +1738,7 @@ def recommend_music(core, params, *, similar_only=False, exclude_ids=(), allow_f
             return {"error": "feedback must be a feedback object or an array of feedback items"}
 
     tempo = params.get("tempo")
-    if tempo is not None and tempo not in TEMPO_BANDS:
+    if tempo is not None and (not isinstance(tempo, str) or tempo not in TEMPO_BANDS):
         return {"error": "tempo must be slow, medium or fast"}
 
     tempo_range = None
@@ -1827,10 +1895,32 @@ def _recommend_music_pinned(
     request_id = f"req_{uuid.uuid4().hex[:12]}"
     recommendation_batch_id = f"batch_{int(now)}_{uuid.uuid4().hex[:6]}"
 
-    # 1. Load user history across all available sources (concurrently under pinned cookie).
-    weekly_records, all_time_records, liked_ids, recent_records = _fetch_initial_history(
-        core, uid, has_account_context,
-    )
+    # 1. Load user history + (Daily, Private Radar, Personal FM) concurrently in Wave 1!
+    cookie, csrf = core._active_cookie_and_csrf()
+
+    def _run_with_cookie(fn):
+        with core.using_cookie(cookie, csrf, generation=pinned_gen):
+            return fn()
+
+    want_bg_feeds = bool(has_account_context and genre is None and not similar_only)
+    daily_songs = radar_songs = fm_songs = None
+    if want_bg_feeds:
+        with ThreadPoolExecutor(max_workers=4) as wave1_pool:
+            f_hist = wave1_pool.submit(_run_with_cookie, lambda: _fetch_initial_history(core, uid, has_account_context))
+            f_daily = wave1_pool.submit(
+                _run_with_cookie,
+                lambda: core._daily_songs(core.netease_request('/api/v3/discovery/recommend/songs', method='GET')),
+            )
+            f_radar = wave1_pool.submit(_run_with_cookie, lambda: _fetch_private_radar_tracks(core))
+            f_fm = wave1_pool.submit(_run_with_cookie, lambda: _fetch_personal_fm_tracks(core))
+            weekly_records, all_time_records, liked_ids, recent_records = f_hist.result()
+            daily_songs = f_daily.result()
+            radar_songs = f_radar.result()
+            fm_songs = f_fm.result()
+    else:
+        weekly_records, all_time_records, liked_ids, recent_records = _fetch_initial_history(
+            core, uid, has_account_context,
+        )
     history_sources = {
         "weekly": weekly_records is not None,
         "all_time": all_time_records is not None,
@@ -1867,8 +1957,11 @@ def _recommend_music_pinned(
     local_listening_map = {}
     if verified_owner is not None and os.path.isfile(core.MUSIC_STATE.path):
         try:
-            local_ids, local_limited = core.MUSIC_STATE.heard_song_ids(verified_owner)
             local_listening_map = core.MUSIC_STATE.local_listening_summary(verified_owner)
+            if local_listening_map:
+                ordered_local = sorted(local_listening_map.items(), key=lambda kv: (-kv[1][1], -kv[0]))
+                local_limited = len(ordered_local) > 10000
+                local_ids = [sid for sid, _ in ordered_local[:10000]]
             if (
                 allow_feedback_write
                 and track_impressions
@@ -1902,12 +1995,22 @@ def _recommend_music_pinned(
         ) if not history_sources[source]
     ]
 
-    # Fetch liked catalog details + user's owned playlist library (cached 10m) for full heard & work-key coverage.
+    # Fetch liked catalog details + user's owned playlist library (cached 10m) concurrently for full heard & work-key coverage.
     liked_set = set(liked_ids or ())
-    liked_details = _fetch_liked_details_cached(core, generation, uid, liked_ids) if (uid and liked_ids) else {}
-    owned_ids, owned_songs, owned_song_playlists, owned_ok = (
-        _fetch_owned_playlists_cached(core, generation, uid, liked_set) if uid else (set(), {}, {}, False)
-    )
+    if uid and liked_ids:
+        with ThreadPoolExecutor(max_workers=2) as lib_pool:
+            f_liked_det = lib_pool.submit(_run_with_cookie, lambda: _fetch_liked_details_cached(core, generation, uid, liked_ids))
+            # Owned playlists can start fetching playlist details immediately; pass sampled liked IDs so overlapping details aren't refetched!
+            sampled_liked_set = set(list(dict.fromkeys(liked_ids))[:1000])
+            f_owned = lib_pool.submit(_run_with_cookie, lambda: _fetch_owned_playlists_cached(core, generation, uid, sampled_liked_set))
+            liked_details = f_liked_det.result()
+            owned_ids, owned_songs, owned_song_playlists, owned_ok = f_owned.result()
+    elif uid:
+        liked_details = {}
+        owned_ids, owned_songs, owned_song_playlists, owned_ok = _fetch_owned_playlists_cached(core, generation, uid, liked_set)
+    else:
+        liked_details = {}
+        owned_ids, owned_songs, owned_song_playlists, owned_ok = (set(), {}, {}, False)
     recent_songs_by_id = {}
     for _, rsong in (recent_records or [])[:100]:
         sid = core._positive_int(rsong.get("id"))
@@ -1997,14 +2100,19 @@ def _recommend_music_pinned(
         song_obj = weekly_songs.get(sid) or all_songs.get(sid) or recent_songs_by_id.get(sid) or liked_details.get(sid)
         _add_profile_layer(sid, song_obj, 1.6, "explicit_seed", seed_layer_artists, max_per_artist=0)
 
-    # Layer 1: Explicit positive feedback tracks (up to 8, weight 1.5).
+    # Layer 1: Explicit positive feedback tracks (up to 8, weight 1.5), batching explicit_seeds in the same lookup.
     exp_pos_ids = list(memory.get("positive_song_ids") or ())[:12]
     exp_neg_ids = list(memory.get("negative_song_ids") or ())[:10]
-    missing_fb_ids = [
-        sid for sid in (exp_pos_ids + exp_neg_ids)
-        if sid not in weekly_songs and sid not in all_songs and sid not in recent_songs_by_id and sid not in liked_details
-    ]
+    missing_fb_ids = list(dict.fromkeys(
+        sid for sid in (explicit_seeds + exp_pos_ids + exp_neg_ids)
+        if sid not in weekly_songs and sid not in all_songs and sid not in recent_songs_by_id
+        and sid not in liked_details and sid not in owned_songs
+    ))
     fb_details = {core._positive_int(s["id"]): s for s in core._song_details(missing_fb_ids)} if missing_fb_ids else {}
+    for sid in explicit_seeds:
+        if sid in profile_entries and not profile_entries[sid][0] and sid in fb_details:
+            _, prev_w, prev_layer = profile_entries[sid]
+            profile_entries[sid] = (fb_details[sid], prev_w, prev_layer)
 
     def _known_song_obj(sid):
         return (
@@ -2012,6 +2120,7 @@ def _recommend_music_pinned(
             or all_songs.get(sid)
             or recent_songs_by_id.get(sid)
             or liked_details.get(sid)
+            or owned_songs.get(sid)
             or fb_details.get(sid)
         )
 
@@ -2283,26 +2392,8 @@ def _recommend_music_pinned(
             "reason": clean_reason,
         })
 
-    # 3 & 4. Recall Channels A/B/C: Daily + Private Radar + Personal FM (fetched concurrently under pinned cookie).
+    # 3 & 4. Recall Channels A/B/C: Daily + Private Radar + Personal FM (already fetched in Wave 1).
     bg_feed_conf = 0.52 if seed_focused else 1.0
-    daily_songs = radar_songs = fm_songs = None
-    if has_account_context and genre is None and not similar_only:
-        cookie, csrf = core._active_cookie_and_csrf()
-
-        def _fetch_channel(fn):
-            with core.using_cookie(cookie, csrf):
-                return fn()
-
-        with ThreadPoolExecutor(max_workers=3) as executor:
-            f_daily = executor.submit(
-                _fetch_channel,
-                lambda: core._daily_songs(core.netease_request('/api/v3/discovery/recommend/songs', method='GET')),
-            )
-            f_radar = executor.submit(_fetch_channel, lambda: _fetch_private_radar_tracks(core))
-            f_fm = executor.submit(_fetch_channel, lambda: _fetch_personal_fm_tracks(core))
-            daily_songs = f_daily.result()
-            radar_songs = f_radar.result()
-            fm_songs = f_fm.result()
 
     if daily_songs is not None and genre is None:
         source_count += 1
@@ -2446,17 +2537,16 @@ def _recommend_music_pinned(
 
     missing_seeds = [
         sid for sid in seed_sources
-        if sid not in profile_song_objs and sid not in weekly_songs and sid not in all_songs and sid not in liked_details
+        if not (profile_song_objs.get(sid) or _known_song_obj(sid))
     ]
     fetched_seeds = {core._positive_int(song["id"]): song for song in core._song_details(missing_seeds)} if missing_seeds else {}
     seed_records = {}
     seed_songs = []
+    seed_sim_targets = []
     for seed_id, source in seed_sources.items():
         seed = (
             profile_song_objs.get(seed_id)
-            or weekly_songs.get(seed_id)
-            or all_songs.get(seed_id)
-            or liked_details.get(seed_id)
+            or _known_song_obj(seed_id)
             or fetched_seeds.get(seed_id, {})
         )
         seed_records[seed_id] = seed
@@ -2474,23 +2564,34 @@ def _recommend_music_pinned(
             else:
                 warnings.append(f"Title for seed song {seed_id} is unavailable")
             seed_label = f"ID {seed_id}"
-        origin = {"requested": "指定歌曲", "liked": "红心歌曲", "plays": "播放排行中的歌曲", "recent": "最近听过的歌曲"}[source]
-        songs, error = core._similar_songs(seed_id)
-        if error:
-            warnings.append(f"Similar songs for seed {seed_id} are unavailable")
-            continue
-        source_count += 1
-        for rank, song in enumerate(songs):
-            add_candidate(
-                song, "similar", f"网易云将这首歌列为{origin} {seed_label} 的相似歌曲。",
-                rank=rank, channel_total=len(songs),
-                source_song_id=seed_id,
-                source_song_title=(summary["name"] if summary["name"] != "?" else None),
-                relation=f"netease_similar_1hop:{source}",
-            )
+        seed_sim_targets.append((seed_id, source, summary, seed_label))
+
+    if seed_sim_targets:
+        if len(seed_sim_targets) > 1:
+            with ThreadPoolExecutor(max_workers=min(len(seed_sim_targets), 6)) as sim_pool:
+                sim_results = list(sim_pool.map(
+                    lambda item: _run_with_cookie(lambda sid=item[0]: core._similar_songs(sid)),
+                    seed_sim_targets,
+                ))
+        else:
+            sim_results = [core._similar_songs(seed_sim_targets[0][0])]
+        for (seed_id, source, summary, seed_label), (songs, error) in zip(seed_sim_targets, sim_results):
+            if error:
+                warnings.append(f"Similar songs for seed {seed_id} are unavailable")
+                continue
+            origin = {"requested": "指定歌曲", "liked": "红心歌曲", "plays": "播放排行中的歌曲", "recent": "最近听过的歌曲"}[source]
+            source_count += 1
+            for rank, song in enumerate(songs):
+                add_candidate(
+                    song, "similar", f"网易云将这首歌列为{origin} {seed_label} 的相似歌曲。",
+                    rank=rank, channel_total=len(songs),
+                    source_song_id=seed_id,
+                    source_song_title=(summary["name"] if summary["name"] != "?" else None),
+                    relation=f"netease_similar_1hop:{source}",
+                )
 
     # 5b. When explicit seeds drive the request, deepen seed-anchored graph recall (2-hop similar + seed-artist siblings)
-    # so the seed actually defines the candidate pool instead of being diluted by static global feeds!
+    # concurrently so the seed actually defines the candidate pool without adding serial RTTs!
     if seed_focused and genre is None:
         hop1_anchors = []
         hop1_artists = set()
@@ -2505,8 +2606,37 @@ def _recommend_music_pinned(
                 hop1_artists.add(art)
             if len(hop1_anchors) >= 3:
                 break
-        for hop_id, hop_name in hop1_anchors:
-            hop_songs, hop_err = core._similar_songs(hop_id)
+        sibling_specs = []
+        seen_seed_aids = set()
+        for anchor_sid, anchor_seed in list(seed_records.items())[:2]:
+            anchor_title = core._song_summary(anchor_seed).get("name")
+            for art in core._artist_relation_artists(anchor_seed.get("ar") or anchor_seed.get("artists"))[:1]:
+                aid = core._positive_int(art.get("id"))
+                aname = art.get("name") or ""
+                if aid is None or aid in seen_seed_aids or _norm(aname) in (blocked_artists | avoid_artist_keys):
+                    continue
+                seen_seed_aids.add(aid)
+                sibling_specs.append((anchor_sid, anchor_title, aid, aname))
+        hop2_results = []
+        sib_results = []
+        total_seed_jobs = len(hop1_anchors) + len(sibling_specs)
+        if total_seed_jobs > 1:
+            with ThreadPoolExecutor(max_workers=min(total_seed_jobs, 5)) as hop_pool:
+                hop_futs = [
+                    hop_pool.submit(_run_with_cookie, lambda hid=hop_id: core._similar_songs(hid))
+                    for hop_id, _ in hop1_anchors
+                ]
+                sib_futs = [
+                    hop_pool.submit(_run_with_cookie, lambda a_id=aid: core.netease_request(f'/api/artist/top/song?id={a_id}', method='GET'))
+                    for _, _, aid, _ in sibling_specs
+                ]
+                hop2_results = [f.result() for f in hop_futs]
+                sib_results = [f.result() for f in sib_futs]
+        else:
+            hop2_results = [core._similar_songs(hop_id) for hop_id, _ in hop1_anchors]
+            sib_results = [core.netease_request(f'/api/artist/top/song?id={aid}', method='GET') for _, _, aid, _ in sibling_specs]
+
+        for (hop_id, hop_name), (hop_songs, hop_err) in zip(hop1_anchors, hop2_results):
             if hop_err or not hop_songs:
                 continue
             hop_label = f"《{hop_name}》" if hop_name and hop_name != "?" else f"ID {hop_id}"
@@ -2520,35 +2650,25 @@ def _recommend_music_pinned(
                     source_song_title=(hop_name if hop_name and hop_name != "?" else None),
                     relation="netease_similar_2hop",
                 )
-        # Also pull up to 3 unseen sibling tracks from the explicit seed's own artist(s).
-        seen_seed_aids = set()
-        for anchor_sid, anchor_seed in list(seed_records.items())[:2]:
-            anchor_title = core._song_summary(anchor_seed).get("name")
-            for art in core._artist_relation_artists(anchor_seed.get("ar") or anchor_seed.get("artists"))[:1]:
-                aid = core._positive_int(art.get("id"))
-                aname = art.get("name") or ""
-                if aid is None or aid in seen_seed_aids or _norm(aname) in (blocked_artists | avoid_artist_keys):
+        for (anchor_sid, anchor_title, aid, aname), raw_top in zip(sibling_specs, sib_results):
+            if core._object(raw_top).get("code") != 200:
+                continue
+            top_songs = core._record_list(core._object(raw_top).get("songs"), id_key="id") or []
+            added_sib = 0
+            for rank, song in enumerate(top_songs):
+                if added_sib >= 4:
+                    break
+                sid = core._positive_int(song.get("id"))
+                if sid is None or sid in explicit_seed_set or (not include_heard and sid in known_ids):
                     continue
-                seen_seed_aids.add(aid)
-                raw_top = core.netease_request(f'/api/artist/top/song?id={aid}', method='GET')
-                if core._object(raw_top).get("code") != 200:
-                    continue
-                top_songs = core._record_list(core._object(raw_top).get("songs"), id_key="id") or []
-                added_sib = 0
-                for rank, song in enumerate(top_songs):
-                    if added_sib >= 4:
-                        break
-                    sid = core._positive_int(song.get("id"))
-                    if sid is None or sid in explicit_seed_set or (not include_heard and sid in known_ids):
-                        continue
-                    add_candidate(
-                        song, "related_album", f"来自种子歌手 {aname} 的其他作品。" if aname else "来自种子歌手的其他作品。",
-                        rank=rank, channel_total=len(top_songs), confidence=0.92,
-                        source_song_id=anchor_sid,
-                        source_song_title=(anchor_title if anchor_title != "?" else None),
-                        relation="seed_artist_sibling",
-                    )
-                    added_sib += 1
+                add_candidate(
+                    song, "related_album", f"来自种子歌手 {aname} 的其他作品。" if aname else "来自种子歌手的其他作品。",
+                    rank=rank, channel_total=len(top_songs), confidence=0.92,
+                    source_song_id=anchor_sid,
+                    source_song_title=(anchor_title if anchor_title != "?" else None),
+                    relation="seed_artist_sibling",
+                )
+                added_sib += 1
 
     # 7. Recall Channel E: Explicit Genre / Mood / Language Steering / Multi-Direction Exploration Categories.
     exploration_genres = []
@@ -2590,9 +2710,51 @@ def _recommend_music_pinned(
         or any("古典" in s or "classical" in s.casefold() for s in req_styles)
     )
 
+    # Pre-fetch Categories E, Related Albums F, Focus Artists, and LLM Candidates G concurrently!
+    all_cats_to_fetch = list(dict.fromkeys([*exploration_genres, *language_categories_to_pull[:2]]))
+    rel_anchors = (
+        list(seed_records.items())[: (2 if (seed_focused or mode == "explore") else 1)]
+        if (genre is None and seed_records and (seed_focused or mode == "explore" or novelty >= 0.65 or wildcard_slots > 0))
+        else []
+    )
+    want_focus = bool(focus_artists and genre is None)
+    llm_ids = [item["song_id"] for item in llm_candidates] if llm_candidates else []
+    prefetched_cats = {}
+    prefetched_rel = []
+    prefetched_focus = []
+    llm_details = {}
+    total_ext_jobs = len(all_cats_to_fetch) + len(rel_anchors) + (1 if want_focus else 0) + (1 if llm_ids else 0)
+    if total_ext_jobs > 1:
+        with ThreadPoolExecutor(max_workers=min(total_ext_jobs, 6)) as ext_pool:
+            cat_futs = {cn: ext_pool.submit(_run_with_cookie, lambda c=cn: core._category_songs(c)) for cn in all_cats_to_fetch}
+            rel_futs = [
+                ext_pool.submit(
+                    _run_with_cookie,
+                    lambda s=aseed: _related_album_songs_filtered(core, s, blocked_artists | avoid_artist_keys),
+                )
+                for _, aseed in rel_anchors
+            ]
+            foc_fut = ext_pool.submit(_run_with_cookie, lambda: _focus_artist_tracks(core, focus_artists)) if want_focus else None
+            llm_fut = ext_pool.submit(_run_with_cookie, lambda: core._song_details(llm_ids)) if llm_ids else None
+            prefetched_cats = {cn: fut.result() for cn, fut in cat_futs.items()}
+            prefetched_rel = [fut.result() for fut in rel_futs]
+            if foc_fut is not None:
+                prefetched_focus = foc_fut.result()
+            if llm_fut is not None:
+                llm_details = {core._positive_int(song["id"]): song for song in llm_fut.result()}
+    else:
+        for cn in all_cats_to_fetch:
+            prefetched_cats[cn] = core._category_songs(cn)
+        for _, aseed in rel_anchors:
+            prefetched_rel.append(_related_album_songs_filtered(core, aseed, blocked_artists | avoid_artist_keys))
+        if want_focus:
+            prefetched_focus = _focus_artist_tracks(core, focus_artists)
+        if llm_ids:
+            llm_details = {core._positive_int(song["id"]): song for song in core._song_details(llm_ids)}
+
     def _pull_category(cat_name, *, cat_limit, mark_language=False):
         nonlocal source_count
-        category = core._category_songs(cat_name)
+        category = prefetched_cats[cat_name] if cat_name in prefetched_cats else core._category_songs(cat_name)
         if category is None:
             return None
         source_count += 1
@@ -2669,37 +2831,30 @@ def _recommend_music_pinned(
     )
 
     # 8. Recall Channel F: Deep-cut Related Artist Albums (+ focus artists).
-    if genre is None and seed_records and (seed_focused or mode == "explore" or novelty >= 0.65 or wildcard_slots > 0):
-        anchors = list(seed_records.items())[: (2 if (seed_focused or mode == "explore") else 1)]
-        for anchor_sid, anchor_seed in anchors:
-            anchor_title = core._song_summary(anchor_seed).get("name")
-            related_songs = _related_album_songs_filtered(core, anchor_seed, blocked_artists | avoid_artist_keys)
-            if related_songs:
-                source_count += 1
-                for rank, item in enumerate(related_songs):
-                    song, reason = item[0], item[1]
-                    add_candidate(
-                        song, "related_album", reason, rank=rank, channel_total=len(related_songs),
-                        source_song_id=anchor_sid,
-                        source_song_title=(anchor_title if anchor_title != "?" else None),
-                        relation="similar_artist_album",
-                    )
-
-    if focus_artists and genre is None:
-        focus_tracks = _focus_artist_tracks(core, focus_artists)
-        if focus_tracks:
+    for (anchor_sid, anchor_seed), related_songs in zip(rel_anchors, prefetched_rel):
+        anchor_title = core._song_summary(anchor_seed).get("name")
+        if related_songs:
             source_count += 1
-            for rank, item in enumerate(focus_tracks):
+            for rank, item in enumerate(related_songs):
                 song, reason = item[0], item[1]
                 add_candidate(
-                    song, "related_album", reason, rank=rank, channel_total=len(focus_tracks),
-                    relation="focus_artist_top_tracks",
+                    song, "related_album", reason, rank=rank, channel_total=len(related_songs),
+                    source_song_id=anchor_sid,
+                    source_song_title=(anchor_title if anchor_title != "?" else None),
+                    relation="similar_artist_album",
                 )
+
+    if want_focus and prefetched_focus:
+        source_count += 1
+        for rank, item in enumerate(prefetched_focus):
+            song, reason = item[0], item[1]
+            add_candidate(
+                song, "related_album", reason, rank=rank, channel_total=len(prefetched_focus),
+                relation="focus_artist_top_tracks",
+            )
 
     # 9. Recall Channel G: Cloud LLM-injected candidates (LLM Co-Reasoning!).
     if llm_candidates:
-        llm_ids = [item["song_id"] for item in llm_candidates]
-        llm_details = {core._positive_int(song["id"]): song for song in core._song_details(llm_ids)}
         llm_added = 0
         for rank, entry in enumerate(llm_candidates):
             song = llm_details.get(entry["song_id"])
@@ -2958,6 +3113,7 @@ def _recommend_music_pinned(
         )
 
     session_context = None
+    computed_sessions = []
     if include_session_context and (recent_records or local_ids):
         raw_sess_events = _build_session_events(core, verified_owner, recent_records, limit=80)
         sess_meta = dict(profile_meta)
@@ -2967,15 +3123,15 @@ def _recommend_music_pinned(
         ]
         if missing_sess_meta:
             sess_meta.update(core.MUSIC_METADATA.get_many(core._CORE_REF, list(dict.fromkeys(missing_sess_meta))[:15]))
-        sessions = analyze_listening_sessions(raw_sess_events, sess_meta, owner=verified_owner)
-        if sessions:
-            latest = sessions[0]
+        computed_sessions = analyze_listening_sessions(raw_sess_events, sess_meta, owner=verified_owner)
+        if computed_sessions:
+            latest = computed_sessions[0]
             session_context = {
                 "latest_session": {
                     k: v for k, v in latest.items()
                     if (evidence_level == "verbose" or k != "events")
                 },
-                "recent_session_count": len(sessions),
+                "recent_session_count": len(computed_sessions),
                 "data_source_note": (
                     "Local host playback rows provide measured actual_play_duration; "
                     "NetEase recent_plays snapshots report play timestamps only (actual_play_duration is null)."
@@ -3281,15 +3437,25 @@ def _recommend_music_pinned(
                 },
             }
         try:
-            if selected:
+            primary_imp_items = [
+                _pack_imp(item) for item in selected
+                if not (include_heard and item["id"] in known_ids and item["id"] not in impressions)
+            ]
+            if primary_imp_items:
                 core.MUSIC_STATE.record_impressions(
-                    verified_owner, [_pack_imp(item) for item in selected], now=now, exposure_kind="primary",
+                    verified_owner, primary_imp_items, now=now, exposure_kind="primary",
                 )
-                impressions_recorded = len(selected)
-            if balanced_pool:
+                impressions_recorded = len(primary_imp_items)
+            pool_imp_items = [
+                _pack_imp(item) for item in balanced_pool
+                if not (include_heard and item["id"] in known_ids and item["id"] not in pool_impressions)
+            ]
+            if pool_imp_items:
                 core.MUSIC_STATE.record_impressions(
-                    verified_owner, [_pack_imp(item) for item in balanced_pool], now=now, exposure_kind="pool",
+                    verified_owner, pool_imp_items, now=now, exposure_kind="pool",
                 )
+            if computed_sessions and hasattr(core.MUSIC_STATE, "save_listening_sessions"):
+                core.MUSIC_STATE.save_listening_sessions(verified_owner, computed_sessions[:10], now=now)
             if selected or balanced_pool:
                 core.MUSIC_STATE.record_recommendation_batch(
                     verified_owner,
@@ -3482,7 +3648,7 @@ def _normalize_feedback_entry(core, raw):
         explicit_dims.add("decade")
 
     scope = raw.get("scope")
-    if scope is not None and scope not in ("song", "vibe", "full"):
+    if scope is not None and (not isinstance(scope, str) or scope not in ("song", "vibe", "full")):
         return None, {"error": "scope must be song, vibe or full"}
 
     note = raw.get("note")
@@ -3588,7 +3754,7 @@ def record_recommendation_feedback(core, params):
             elif new_rating is not None:
                 new_action = RATING_TO_ACTION[new_rating]
             new_scope = params.get("scope")
-            if new_scope is not None and new_scope not in ("song", "vibe", "full"):
+            if new_scope is not None and (not isinstance(new_scope, str) or new_scope not in ("song", "vibe", "full")):
                 return {"error": "scope must be song, vibe or full"}
             new_tags = None
             if params.get("reason_tags") is not None:
@@ -3605,8 +3771,10 @@ def record_recommendation_feedback(core, params):
                 owner, fb_id, action=new_action, rating=new_rating, scope=new_scope,
                 reason_tags=new_tags, note=new_note, delete=delete_flag,
             )
-        except (OSError, sqlite3.Error, ValueError) as exc:
+        except ValueError as exc:
             return {"error": f"Could not correct feedback: {exc}"}
+        except (OSError, sqlite3.Error) as exc:
+            return {"error": f"Could not correct feedback ({type(exc).__name__})"}
 
     raw_batch_id = params.get("batch_id")
     if raw_batch_id is not None and (not isinstance(raw_batch_id, str) or not raw_batch_id.strip() or len(raw_batch_id.strip()) > 80):
@@ -3672,8 +3840,7 @@ def record_recommendation_feedback(core, params):
         except (OSError, sqlite3.Error):
             pass
 
-    results = []
-    dedup_count = 0
+    prepared_calls = []
     for item in parsed_items:
         song_id = item["song_id"]
         artists = list(item["artists"])
@@ -3705,30 +3872,73 @@ def record_recommendation_feedback(core, params):
 
         if item["action"] == "block_artist" and not artists:
             return {"error": "Could not resolve an artist to block."}
+        prepared_calls.append((item, song_id, artists, styles, moods, language, decade, track_summary))
 
-        try:
-            recorded = core.MUSIC_STATE.record_feedback(
-                owner, item["action"], song_id=song_id, artists=artists, styles=styles, moods=moods,
-                reason_tags=item["reason_tags"], language=language, decade=decade,
-                sources=item["sources"], rating=item["rating"], scope=item["scope"],
-                origin="explicit", explicit_dims=item["explicit_dims"], note=item["note"],
-                idempotency_key=item["idempotency_key"],
-                request_id=item["request_id"],
-                impression_id=item["impression_id"],
-                source_agent=item["source_agent"],
-                source_channel=item["source_channel"],
-                event_origin=item["event_origin"],
-            )
-        except (OSError, sqlite3.Error, ValueError) as exc:
-            return {"error": f"Could not store feedback: {exc}"}
-
-        is_dup = bool(recorded.get("deduplicated"))
-        if is_dup:
-            dedup_count += 1
-        rec_out = {"status": ("duplicate_skipped" if is_dup else "recorded"), **recorded}
-        if track_summary:
-            rec_out["track"] = track_summary
-        results.append(rec_out)
+    results = []
+    dedup_count = 0
+    try:
+        if len(prepared_calls) > 1 and hasattr(core.MUSIC_STATE, "finalize_feedback_batch_conn"):
+            now_batch = time.time()
+            any_revised = False
+            any_lifecycle = False
+            with core.MUSIC_STATE.connect(immediate=True) as batch_conn:
+                for item, song_id, artists, styles, moods, language, decade, track_summary in prepared_calls:
+                    recorded = core.MUSIC_STATE.record_feedback(
+                        owner, item["action"], song_id=song_id, artists=artists, styles=styles, moods=moods,
+                        reason_tags=item["reason_tags"], language=language, decade=decade,
+                        sources=item["sources"], rating=item["rating"], scope=item["scope"],
+                        origin="explicit", explicit_dims=item["explicit_dims"], note=item["note"],
+                        idempotency_key=item["idempotency_key"],
+                        request_id=item["request_id"],
+                        impression_id=item["impression_id"],
+                        source_agent=item["source_agent"],
+                        source_channel=item["source_channel"],
+                        event_origin=item["event_origin"],
+                        now=now_batch,
+                        _conn=batch_conn,
+                        _defer_maintenance=True,
+                    )
+                    if recorded.get("revised"):
+                        any_revised = True
+                    if item["action"] in ("delivered", "impression", "audition"):
+                        any_lifecycle = True
+                    is_dup = bool(recorded.get("deduplicated"))
+                    if is_dup:
+                        dedup_count += 1
+                    rec_out = {"status": ("duplicate_skipped" if is_dup else "recorded"), **recorded}
+                    if track_summary:
+                        rec_out["track"] = track_summary
+                    results.append(rec_out)
+                final_total = core.MUSIC_STATE.finalize_feedback_batch_conn(
+                    batch_conn, owner, need_rebuild=any_revised, trim_impressions=any_lifecycle, now=now_batch,
+                )
+                if results:
+                    results[-1]["total_feedback_events"] = final_total
+        else:
+            for item, song_id, artists, styles, moods, language, decade, track_summary in prepared_calls:
+                recorded = core.MUSIC_STATE.record_feedback(
+                    owner, item["action"], song_id=song_id, artists=artists, styles=styles, moods=moods,
+                    reason_tags=item["reason_tags"], language=language, decade=decade,
+                    sources=item["sources"], rating=item["rating"], scope=item["scope"],
+                    origin="explicit", explicit_dims=item["explicit_dims"], note=item["note"],
+                    idempotency_key=item["idempotency_key"],
+                    request_id=item["request_id"],
+                    impression_id=item["impression_id"],
+                    source_agent=item["source_agent"],
+                    source_channel=item["source_channel"],
+                    event_origin=item["event_origin"],
+                )
+                is_dup = bool(recorded.get("deduplicated"))
+                if is_dup:
+                    dedup_count += 1
+                rec_out = {"status": ("duplicate_skipped" if is_dup else "recorded"), **recorded}
+                if track_summary:
+                    rec_out["track"] = track_summary
+                results.append(rec_out)
+    except ValueError as exc:
+        return {"error": f"Could not store feedback: {exc}"}
+    except (OSError, sqlite3.Error) as exc:
+        return {"error": f"Could not store feedback ({type(exc).__name__})"}
 
     if not is_batch:
         return results[0]
@@ -3754,7 +3964,7 @@ def get_taste_memory(core, params):
     try:
         memory = core.MUSIC_STATE.recommendation_memory(owner, recent_limit=top)
     except (OSError, sqlite3.Error) as exc:
-        return {"error": f"Could not read taste memory: {exc}"}
+        return {"error": f"Could not read taste memory ({type(exc).__name__})"}
     summary = _summarize_memory(memory, top=top)
     out = {
         "algorithm": ALGORITHM_VERSION,
@@ -3812,6 +4022,15 @@ def record_implicit_action(core, action, song_ids, *, dedupe_window=0.0, source_
             return
         return
 
+    # For explicit like, enrich from catalog & encyclopedia when not yet in L1 cache so artist/style bandit arms learn immediately!
+    if action == "save" or action == "like":
+        missing_meta = [sid for sid in clean_ids if sid not in core.MUSIC_METADATA.cache]
+        details_map = {core._positive_int(s["id"]): s for s in core._song_details(clean_ids)} if action == "like" else {}
+        meta_map = core.MUSIC_METADATA.get_many(core._CORE_REF, missing_meta) if (action == "like" and missing_meta) else {}
+    else:
+        details_map = {}
+        meta_map = {}
+
     require_impression = action in ("audition", "play")
     for song_id in clean_ids:
         try:
@@ -3819,12 +4038,15 @@ def record_implicit_action(core, action, song_ids, *, dedupe_window=0.0, source_
                 continue
             with core.MUSIC_METADATA.lock:
                 cached_meta = core.MUSIC_METADATA.cache.get(song_id)
-            meta = cached_meta[1] if cached_meta else {}
+            meta = (cached_meta[1] if cached_meta else None) or meta_map.get(song_id) or {}
+            song_obj = details_map.get(song_id) or {}
+            artists = core._song_artist_names(song_obj) if song_obj else ()
+            decade = _song_decade(core._song_summary(song_obj).get("year")) if song_obj else None
             styles = meta.get("styles", [])
             moods = [t for t in meta.get("tags", []) if t in _MOOD_TAGS]
             core.MUSIC_STATE.record_feedback(
-                owner, action, song_id=song_id, styles=styles, moods=moods,
-                language=meta.get("language"), origin="implicit",
+                owner, action, song_id=song_id, artists=artists, styles=styles, moods=moods,
+                language=meta.get("language"), decade=decade, origin="implicit",
                 request_id=request_id, source_agent=clean_agent,
             )
         except (OSError, sqlite3.Error, ValueError):
@@ -3883,10 +4105,25 @@ def _load_history_snapshot(core):
                 local_listening_map = {}
 
         liked_set = set(liked_ids or ())
-        liked_details = _fetch_liked_details_cached(core, generation, uid, liked_ids) if (uid and liked_ids) else {}
-        owned_ids, owned_songs, owned_song_playlists, owned_ok = (
-            _fetch_owned_playlists_cached(core, generation, uid, liked_set) if uid else (set(), {}, {}, False)
-        )
+        if uid and liked_ids:
+            cookie, csrf = core._active_cookie_and_csrf()
+
+            def _run_lib(fn):
+                with core.using_cookie(cookie, csrf, generation=pinned_gen):
+                    return fn()
+
+            sampled_liked_set = set(list(dict.fromkeys(liked_ids))[:1000])
+            with ThreadPoolExecutor(max_workers=2) as lib_pool:
+                f_ld = lib_pool.submit(_run_lib, lambda: _fetch_liked_details_cached(core, generation, uid, liked_ids))
+                f_ow = lib_pool.submit(_run_lib, lambda: _fetch_owned_playlists_cached(core, generation, uid, sampled_liked_set))
+                liked_details = f_ld.result()
+                owned_ids, owned_songs, owned_song_playlists, owned_ok = f_ow.result()
+        elif uid:
+            liked_details = {}
+            owned_ids, owned_songs, owned_song_playlists, owned_ok = _fetch_owned_playlists_cached(core, generation, uid, liked_set)
+        else:
+            liked_details = {}
+            owned_ids, owned_songs, owned_song_playlists, owned_ok = (set(), {}, {}, False)
         has_history = any(history_sources.values()) or bool(local_listening_map)
         history_index = build_history_index(
             core,
@@ -4115,7 +4352,7 @@ def get_recommendation_history(core, params):
         if song_id is None:
             return {"error": "song_id must be a positive integer"}
     stage = params.get("stage")
-    if stage is not None and stage not in EXPOSURE_STAGES:
+    if stage is not None and (not isinstance(stage, str) or stage not in EXPOSURE_STAGES):
         return {"error": f"stage must be one of: {', '.join(EXPOSURE_STAGES)}"}
     unrated_only = params.get("unrated_only", False)
     if type(unrated_only) is not bool:
@@ -4150,7 +4387,7 @@ def get_recommendation_history(core, params):
                     e.setdefault("title", ent.get("title"))
                     e.setdefault("artist", ent.get("artist"))
     except (OSError, sqlite3.Error) as exc:
-        return {"error": f"Could not read recommendation history: {exc}"}
+        return {"error": f"Could not read recommendation history ({type(exc).__name__})"}
     return {"algorithm": ALGORITHM_VERSION, "server_version": core.VERSION, **res}
 
 
@@ -4165,19 +4402,22 @@ def get_feedback_history(core, params):
     until, err = _parse_timestamp(params.get("until"), name="until")
     if err:
         return err
+    since_updated_at, err = _parse_timestamp(params.get("since_updated_at"), name="since_updated_at")
+    if err:
+        return err
     song_id = None
     if params.get("song_id") not in (None, ""):
         song_id = core._positive_int(params.get("song_id"))
         if song_id is None:
             return {"error": "song_id must be a positive integer"}
     action = params.get("action")
-    if action is not None and action not in FEEDBACK_WEIGHTS:
+    if action is not None and (not isinstance(action, str) or action not in FEEDBACK_WEIGHTS):
         return {"error": f"action must be one of: {', '.join(sorted(FEEDBACK_WEIGHTS))}"}
     origin = params.get("origin")
-    if origin is not None and origin not in ("explicit", "implicit"):
+    if origin is not None and (not isinstance(origin, str) or origin not in ("explicit", "implicit")):
         return {"error": "origin must be explicit or implicit"}
     event_origin = params.get("event_origin")
-    if event_origin is not None and event_origin not in EVENT_ORIGINS:
+    if event_origin is not None and (not isinstance(event_origin, str) or event_origin not in EVENT_ORIGINS):
         return {"error": f"event_origin must be one of: {', '.join(sorted(EVENT_ORIGINS))}"}
     since_feedback_id = None
     if params.get("since_feedback_id") not in (None, ""):
@@ -4196,14 +4436,15 @@ def get_feedback_history(core, params):
 
     try:
         res = core.MUSIC_STATE.get_feedback_history(
-            owner, since=since, until=until, since_feedback_id=since_feedback_id, song_id=song_id,
+            owner, since=since, until=until, since_feedback_id=since_feedback_id,
+            since_updated_at=since_updated_at, song_id=song_id,
             request_id=params.get("request_id"), impression_id=params.get("impression_id"),
             action=action, origin=origin, event_origin=event_origin,
             source_agent=source_agent, exclude_source_agent=exclude_source_agent,
             limit=limit, offset=offset,
         )
     except (OSError, sqlite3.Error) as exc:
-        return {"error": f"Could not read feedback history: {exc}"}
+        return {"error": f"Could not read feedback history ({type(exc).__name__})"}
     return {"algorithm": ALGORITHM_VERSION, "server_version": core.VERSION, **res}
 
 
@@ -4285,7 +4526,7 @@ def get_candidate_relations(core, params):
                 include_candidates=True, limit=40,
             )
         except (OSError, sqlite3.Error) as exc:
-            return {"error": f"Could not read recommendation batch: {exc}"}
+            return {"error": f"Could not read recommendation batch ({type(exc).__name__})"}
         for ex in hist.get("exposures", []):
             sid = ex.get("song_id")
             if isinstance(sid, int) and sid not in song_ids:

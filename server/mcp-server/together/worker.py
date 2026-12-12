@@ -59,6 +59,7 @@ class Config:
 class TogetherWorker:
     def __init__(self, api, config, sidecar=None):
         self.api, self.config, self.sidecar = api, config, sidecar
+        self.relay = None
         self.lock = threading.RLock()
         self.queue_lock = threading.Lock()
         self.stop_event = threading.Event()
@@ -101,6 +102,11 @@ class TogetherWorker:
     def stop(self):
         self.stop_event.set()
         self.wake.set()
+        if self.relay:
+            try:
+                self.relay.stop()
+            except Exception:
+                pass
         if self.sidecar:
             self.sidecar.stop()
 
@@ -191,7 +197,7 @@ class TogetherWorker:
         else:
             return None  # nobody is allowed to pull us into a room
         for uid in contacts:
-            invite = parse_latest_invite(self.api.private_history(uid), uid)
+            invite = parse_latest_invite(self.api.private_history(uid), uid, own_uid=own)
             if invite and invite['room_id'] not in self.handled_invites:
                 if self.config.inviter_uid and invite['inviter_id'] != self.config.inviter_uid:
                     continue
@@ -231,11 +237,15 @@ class TogetherWorker:
             self._emit('room', message, '一起听 · 结束了', room_id, chat_room_id)
 
     def _heartbeat(self):
-        playing = self.playing
-        if not playing or time.time() - self.last_heartbeat < self.config.heartbeat_s:
+        with self.lock:
+            room_id = self.room_id
+            playing = dict(self.playing) if self.playing else None
+            last_hb = self.last_heartbeat
+        if not room_id or not playing or time.time() - last_hb < self.config.heartbeat_s:
             return
-        self.api.heartbeat(self.room_id, playing['song_id'], playing['status'] == 'PLAY', self.progress_ms())
-        self.last_heartbeat = time.time()
+        self.api.heartbeat(room_id, playing['song_id'], playing['status'] == 'PLAY', self.progress_ms())
+        with self.lock:
+            self.last_heartbeat = time.time()
 
     def _ensure_realtime(self):
         if not self.sidecar or not self.chat_room_id or self.sidecar.connected:
@@ -455,7 +465,8 @@ class TogetherWorker:
         if room_id and room_id != current_room:
             return {'ok': False, 'error': 'room changed'}
         if not (sidecar and sidecar.connected and chat_room):
-            return {'ok': False, 'error': self.realtime_note or 'room chat not connected'}
+            return {'ok': False, 'retryable': bool(sidecar),
+                    'error': self.realtime_note or 'room chat not connected'}
         try:
             msg = build_text_message(text, current_room, str(uuid.uuid4()), self.account)
         except ValueError as e:
@@ -584,7 +595,8 @@ class TogetherWorker:
                 'song_id': song_id, 'after': current}
 
     def leave(self):
-        room_id = self.room_id
+        with self.lock:
+            room_id = self.room_id
         if not room_id:
             return {'ok': False, 'error': 'not in a room'}
         try:

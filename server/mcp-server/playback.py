@@ -4,7 +4,7 @@ import json
 import math
 import os
 import random
-import select
+import selectors
 import shutil
 import socket
 import subprocess
@@ -53,8 +53,14 @@ class Mpv:
         finally:
             child.close()
         self.socket.settimeout(3)
+        self._selector = selectors.DefaultSelector()
+        self._selector.register(self.socket, selectors.EVENT_READ)
 
     def close(self):
+        try:
+            self._selector.close()
+        except Exception:
+            pass
         self.socket.close()
         try:
             self.process.wait(timeout=1)
@@ -65,7 +71,7 @@ class Mpv:
     def _message(self, deadline):
         while (newline := self.buffer.find(b"\n")) < 0:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([self.socket], [], [], remaining)[0]:
+            if remaining <= 0 or not self._selector.select(remaining):
                 raise TimeoutError
             chunk = self.socket.recv(8192)
             if not chunk or len(self.buffer) > 1 << 18:
@@ -165,6 +171,7 @@ class HostPlayer:
         self.status = "idle"
         self.error = None
         self.session = None
+        self._op_seq = 0
 
     def _close_backend(self):
         if self.backend:
@@ -176,6 +183,7 @@ class HostPlayer:
     def close(self):
         self.closed.set()
         with self.lock:
+            self._op_seq += 1
             try:
                 self._capture(flush=True)
             except PlaybackError:
@@ -187,6 +195,7 @@ class HostPlayer:
     def _check_account(self):
         generation = self.generation_for()
         if generation != self.generation:
+            self._op_seq += 1
             self._close_backend()
             self.generation = generation
             self.owner = None
@@ -202,10 +211,22 @@ class HostPlayer:
         self.error = str(error)
         return {"error": self.error, "status": self.status}
 
-    def _start(self, track, *, start_paused=False):
+    def _prepare_transition(self):
+        try:
+            self._capture(flush=True)
+        except PlaybackError:
+            self._close_backend()
+        if self.backend and self.active:
+            try:
+                self.backend.command("set_property", "pause", True)
+            except PlaybackError:
+                self._close_backend()
+        self.active = False
+        self.session = None
+
+    def _load_resolved(self, track, source, media, *, start_paused=False):
         if self.closed.is_set():
             raise PlaybackError("Host playback is shutting down.")
-        source, media = self.source_for(track["song_id"], track["level"])
         if self.generation_for() != self.generation:
             self._check_account()
             raise PlaybackError("NetEase credentials changed while resolving audio. Start playback again.")
@@ -233,6 +254,12 @@ class HostPlayer:
             self.worker = threading.Thread(target=self._monitor, name="netease-playback", daemon=True)
             self.worker.start()
         return state
+
+    def _start(self, track, *, start_paused=False):
+        if self.closed.is_set():
+            raise PlaybackError("Host playback is shutting down.")
+        source, media = self.source_for(track["song_id"], track["level"])
+        return self._load_resolved(track, source, media, start_paused=start_paused)
 
     def _track(self):
         return self.queue[self.order[self.cursor]] if self.cursor >= 0 else None
@@ -300,6 +327,9 @@ class HostPlayer:
 
     def _monitor(self):
         while not self.closed.wait(0.5):
+            next_track = None
+            op_seq = None
+            gen = None
             with self.lock:
                 self._check_account()
                 if not self.active:
@@ -319,7 +349,29 @@ class HostPlayer:
                     target = self.cursor if self.repeat == "song" else self._neighbor(1)
                     if target is not None:
                         self.cursor = target
-                        self._start(self._track())
+                        self._op_seq += 1
+                        op_seq = self._op_seq
+                        gen = self.generation
+                        next_track = self._track()
+                except PlaybackError as error:
+                    self._fail(error)
+                    continue
+            if next_track is None:
+                continue
+            try:
+                source, media = self.source_for(next_track["song_id"], next_track["level"])
+            except PlaybackError as error:
+                with self.lock:
+                    self._check_account()
+                    if self._op_seq == op_seq and self.generation == gen:
+                        self._fail(error)
+                continue
+            with self.lock:
+                self._check_account()
+                if self.closed.is_set() or self._op_seq != op_seq or self.generation != gen:
+                    continue
+                try:
+                    self._load_resolved(next_track, source, media)
                 except PlaybackError as error:
                     self._fail(error)
 
@@ -328,16 +380,37 @@ class HostPlayer:
             self._check_account()
             if expected_generation is not None and self.generation != expected_generation:
                 return {"error": "NetEase credentials changed before playback. Try again."}
-            try:
-                self._capture(flush=True)
-                self.owner = owner
-                state = self._start(tracks[0], start_paused=start_paused)
-            except PlaybackError as error:
-                return self._fail(error)
+            if self.closed.is_set():
+                return self._fail(PlaybackError("Host playback is shutting down."))
+            self._prepare_transition()
+            self.owner = owner
             self.queue = list(tracks)
             self.order = list(range(len(tracks)))
             self.cursor = 0
             self._order_remaining()
+            self._op_seq += 1
+            op_seq = self._op_seq
+            gen = self.generation
+            first_track = self.queue[self.order[0]]
+        try:
+            source, media = self.source_for(first_track["song_id"], first_track["level"])
+        except PlaybackError as error:
+            with self.lock:
+                self._check_account()
+                if self._op_seq != op_seq:
+                    return {"error": "Playback request was superseded.", "status": self.status}
+                return self._fail(error)
+        with self.lock:
+            self._check_account()
+            if self.generation != gen:
+                return {"error": "NetEase credentials changed while resolving audio. Start playback again.",
+                        "status": self.status}
+            if self._op_seq != op_seq:
+                return {"error": "Playback request was superseded.", "status": self.status}
+            try:
+                state = self._load_resolved(first_track, source, media, start_paused=start_paused)
+            except PlaybackError as error:
+                return self._fail(error)
             return self._pack(state)
 
     def _order_remaining(self):
@@ -383,17 +456,39 @@ class HostPlayer:
             target = self._neighbor(offset)
             if target is None:
                 return {"error": "There is no song in that direction in the queue."}
+            if self.closed.is_set():
+                return self._fail(PlaybackError("Host playback is shutting down."))
+            self._prepare_transition()
+            self.cursor = target
+            self._op_seq += 1
+            op_seq = self._op_seq
+            gen = self.generation
+            target_track = self.queue[self.order[target]]
+        try:
+            source, media = self.source_for(target_track["song_id"], target_track["level"])
+        except PlaybackError as error:
+            with self.lock:
+                self._check_account()
+                if self._op_seq != op_seq:
+                    return {"error": "Playback request was superseded.", "status": self.status}
+                return self._fail(error)
+        with self.lock:
+            self._check_account()
+            if self.generation != gen:
+                return {"error": "NetEase credentials changed while resolving audio. Start playback again.",
+                        "status": self.status}
+            if self._op_seq != op_seq:
+                return {"error": "Playback request was superseded.", "status": self.status}
             try:
-                self._capture(flush=True)
-                state = self._start(self.queue[self.order[target]])
+                state = self._load_resolved(target_track, source, media)
             except PlaybackError as error:
                 return self._fail(error)
-            self.cursor = target
             return self._pack(state)
 
     def stop(self):
         with self.lock:
             self._check_account()
+            self._op_seq += 1
             try:
                 self._capture(flush=True)
             except PlaybackError:

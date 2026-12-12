@@ -11,6 +11,7 @@ import urllib.parse
 
 INVITE_MAX_AGE_MS = 5 * 60 * 1000
 INVITE_CLOCK_SKEW_MS = 60 * 1000
+_SAFE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 
 
 def _decode(value):
@@ -59,13 +60,17 @@ def _find_messages(value, depth=0):
     return []
 
 
-def parse_latest_invite(history, contact_uid, now_ms=None):
+def parse_latest_invite(history, contact_uid, now_ms=None, own_uid=None):
     """Newest invitation younger than five minutes, as {room_id, inviter_id, time_ms}, or None."""
     now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
     messages = []
     for msg in _find_messages(history):
         if not isinstance(msg, dict) or msg.get('type') not in (None, 23, '23'):
             continue
+        from_user = msg.get('fromUser')
+        if isinstance(from_user, dict) and from_user.get('userId') not in (None, ''):
+            if own_uid is not None and str(from_user.get('userId')) == str(own_uid):
+                continue
         try:
             timestamp = float(msg.get('time') or 0)
         except (TypeError, ValueError, OverflowError):
@@ -79,6 +84,8 @@ def parse_latest_invite(history, contact_uid, now_ms=None):
             payload = json.loads(msg.get('msg') or '')
         except (TypeError, ValueError):
             continue
+        if not isinstance(payload, dict) or payload.get('type') not in (None, 23, '23'):
+            continue
         url = _find_native_url(payload)
         if not url or not re.search('listenTogether', url, re.I):
             continue
@@ -87,8 +94,12 @@ def parse_latest_invite(history, contact_uid, now_ms=None):
         inviter = re.search(r'[?&]inviterId=([^&#]+)', url, re.I)
         if not room:
             continue
-        return {'room_id': _decode(room.group(1)),
-                'inviter_id': _decode(inviter.group(1)) if inviter else str(contact_uid),
+        room_id = _decode(room.group(1)).strip()
+        inviter_id = (_decode(inviter.group(1)) if inviter else str(contact_uid)).strip()
+        if not _SAFE_ID_RE.match(room_id) or not _SAFE_ID_RE.match(inviter_id):
+            continue
+        return {'room_id': room_id,
+                'inviter_id': inviter_id,
                 'time_ms': int(timestamp)}
     return None
 

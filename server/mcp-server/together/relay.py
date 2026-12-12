@@ -22,6 +22,7 @@ logger = logging.getLogger("mcp-netease.together")
 
 CHANNEL = 'netease'
 STALE_EVENT_S = 10 * 60
+_MAX_RELAY_JSON_BYTES = 4 * 1024 * 1024
 _SYSTEM_CA_FILES = ('/etc/ssl/cert.pem', '/etc/ssl/certs/ca-certificates.crt')
 
 
@@ -75,6 +76,11 @@ class _RelayRedirectHandler(urllib.request.HTTPRedirectHandler):
         except ValueError:
             allowed = False
         if not allowed:
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
             raise urllib.error.URLError('refused redirect outside the relay origin')
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
@@ -102,7 +108,10 @@ class RelayClient:
         req = urllib.request.Request(self.url + path, data=data, method='GET' if body is None else 'POST', headers={
             'Authorization': 'Bearer ' + self.secret, 'Content-Type': 'application/json'})
         with self.opener.open(req, timeout=15) as resp:
-            return json.loads(resp.read().decode())
+            raw = resp.read(_MAX_RELAY_JSON_BYTES + 1)
+        if len(raw) > _MAX_RELAY_JSON_BYTES:
+            raise ValueError('relay response exceeded size limit')
+        return json.loads(raw.decode())
 
     def ready(self):
         """The relay speaks the bridge protocol and its one desktop body is connected."""
@@ -116,6 +125,7 @@ class RelayBridge:
         self.client, self.store, self.worker, self.session = client, store, worker, session
         self.status = {'state': 'starting', 'last_error': None}
         self.stop_event = threading.Event()
+        self._thread = None
 
     # called by the worker for every room event
     def accept(self, event):
@@ -129,7 +139,17 @@ class RelayBridge:
         self.store.add_event(event['key'], payload)
 
     def start(self):
-        threading.Thread(target=self._loop, name='together-relay', daemon=True).start()
+        self._thread = threading.Thread(target=self._loop, name='together-relay', daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=2)
+        try:
+            self.store.close()
+        except Exception:
+            pass
 
     def _loop(self):
         while not self.stop_event.is_set():
@@ -210,6 +230,8 @@ class RelayBridge:
                 self.store.reply_progress(reply['message_id'], i + 1)
                 time.sleep(0.8)
                 continue
+            if result.get('retryable') and time.time() - float(reply.get('created') or 0) < STALE_EVENT_S:
+                return
             # A timeout may still have gone out: do not retry it and risk saying it twice.
             state = 'uncertain' if result.get('uncertain') else 'failed'
             self.store.finish_reply(reply['message_id'], state, result.get('error'))

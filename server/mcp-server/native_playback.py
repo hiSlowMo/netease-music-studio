@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -136,18 +137,37 @@ def _read_queue():
     return tracks
 
 
+_ARTIST_SPLIT_RE = re.compile(r"\s*(?:,|/|、|;|\s+&\s+)\s*")
+
+
 def _track_key(value):
     return (" ".join(unicodedata.normalize("NFKC", value).casefold().split())
             if isinstance(value, str) else "")
 
 
+def _artist_key(value):
+    norm = _track_key(value)
+    if not norm:
+        return ""
+    tokens = [part for part in _ARTIST_SPLIT_RE.split(norm) if part]
+    if len(tokens) <= 1:
+        return norm
+    return " / ".join(sorted(dict.fromkeys(tokens)))
+
+
+def _field_key(field, value):
+    return _artist_key(value) if field == "artist" else _track_key(value)
+
+
 def _same_track(first, second):
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return False
     title = _track_key(first.get("title"))
     if not title or title != _track_key(second.get("title")):
         return False
     matching = False
     for field in ("artist", "album"):
-        left, right = _track_key(first.get(field)), _track_key(second.get(field))
+        left, right = _field_key(field, first.get(field)), _field_key(field, second.get(field))
         if left and right:
             if left != right:
                 return False
@@ -158,7 +178,7 @@ def _same_track(first, second):
 
 def _observed_track_change(before, after):
     for field in ("title", "artist", "album"):
-        left, right = _track_key(before.get(field)), _track_key(after.get(field))
+        left, right = _field_key(field, before.get(field)), _field_key(field, after.get(field))
         if left and right and left != right:
             return True
     return False
@@ -229,7 +249,8 @@ class NetEaseMacPlayer:
                     result["track"] = {**track, **result["track"]}
                     return result
                 if not _queue_match(sample, tracks) and all(
-                    _track_key(track.get(field)) and _track_key(track[field]) == _track_key(sample.get(field))
+                    _field_key(field, track.get(field))
+                    and _field_key(field, track[field]) == _field_key(field, sample.get(field))
                     for field in ("artist", "album")
                 ):
                     result["track"] = {**track, **result["track"]}
@@ -314,6 +335,6 @@ class NetEaseMacPlayer:
         if paused["status"] != "paused":
             return dict(paused, note="Pause could not be confirmed, so the app was not rewound.")
         sample = _read_now_playing()
-        if _sample_status(sample) != "paused" or not _same_track(paused["track"], sample):
+        if _sample_status(sample) != "paused" or not paused.get("track") or not _same_track(paused["track"], sample):
             return _receipt(note="The NetEase app changed state before it could be rewound.")
         return dict(self._seek(sample, 0), stop_behavior="pause_and_rewind")

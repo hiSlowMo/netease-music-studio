@@ -24,6 +24,7 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 import urllib.parse
 
 READ_SCOPE = "netease.read"
@@ -38,6 +39,34 @@ _CODE_TTL = 5 * 60
 _PKCE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 _VERIFIER_RE = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
 _SIGNED_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$")
+
+
+def normalize_rate_limit_key(address: object) -> str:
+    """Canonicalize client IP and bucket non-loopback IPv6 by /64 to prevent subnet rotation bypasses."""
+    raw = str(address or "").strip()
+    if not raw:
+        return "unknown"
+    host = raw.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return raw[:64]
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        if addr.is_loopback:
+            return "::1"
+        return str(ipaddress.IPv6Network((addr, 64), strict=False))
+    return str(addr)
+
+
+def _evict_failed_login_slot(failed_logins: dict[str, list[int]], max_ips: int) -> None:
+    """Evict an unlocked (<5 hits) address before any actively locked (>=5 hits) address."""
+    while len(failed_logins) >= max_ips:
+        victim = next((k for k, v in failed_logins.items() if len(v) < 5), None)
+        if victim is None:
+            victim = next(iter(failed_logins))
+        failed_logins.pop(victim, None)
 _AUTH_FORM_FIELDS = (
     "client_id",
     "redirect_uri",
@@ -243,6 +272,8 @@ class OAuthProvider:
         self._stream = StreamTokenSigner(secret)
         self._used_codes: dict[str, int] = {}
         self._used_codes_heap: list[tuple[int, str]] = []
+        self._used_refresh_tokens: dict[str, int] = {}
+        self._used_refresh_heap: list[tuple[int, str]] = []
         self._refresh_hits: dict[str, list[int]] = {}
         self._failed_logins: dict[str, list[int]] = {}
         self._global_failures: list[int] = []
@@ -333,8 +364,13 @@ class OAuthProvider:
                 or not set(response_types).issubset({"code"})):
             raise OAuthError("invalid_client_metadata", "unsupported response_types")
         client_name = payload.get("client_name")
-        if client_name is not None and (not isinstance(client_name, str) or len(client_name) > 100):
-            raise OAuthError("invalid_client_metadata", "client_name must be at most 100 characters")
+        if client_name is not None:
+            if (not isinstance(client_name, str) or len(client_name) > 100
+                    or any(unicodedata.category(ch).startswith("C") for ch in client_name)):
+                raise OAuthError(
+                    "invalid_client_metadata",
+                    "client_name must be printable text of at most 100 characters",
+                )
 
         now = int(self._now())
         claims = {
@@ -393,8 +429,7 @@ class OAuthProvider:
         scope = " ".join(item for item in self.scopes if item in requested)
         return client, scope
 
-    def issue_authorization_code(self, params: dict) -> str:
-        _, scope = self.validate_authorization_request(params)
+    def _sign_authorization_code(self, params: dict, scope: str) -> str:
         now = int(self._now())
         return self._sign({
             "typ": "code",
@@ -409,7 +444,12 @@ class OAuthProvider:
             "jti": secrets.token_urlsafe(16),
         })
 
-    _MAX_USED_CODES = 50_000
+    def issue_authorization_code(self, params: dict) -> str:
+        _, scope = self.validate_authorization_request(params)
+        return self._sign_authorization_code(params, scope)
+
+    _MAX_USED_CODES = 10_000
+    _MAX_USED_REFRESH = 50_000
     _MAX_FAILED_IPS = 4_096
     _REFRESH_WINDOW = 5 * 60
     _MAX_REFRESH_PER_WINDOW = 60
@@ -423,12 +463,27 @@ class OAuthProvider:
                     self._used_codes.pop(key, None)
             if jti in self._used_codes:
                 return False
-            while len(self._used_codes) >= self._MAX_USED_CODES and self._used_codes_heap:
-                expiry, key = heapq.heappop(self._used_codes_heap)
-                if self._used_codes.get(key) == expiry:
-                    self._used_codes.pop(key, None)
+            if len(self._used_codes) >= self._MAX_USED_CODES:
+                raise OAuthError("temporarily_unavailable", "too many active authorization codes", 429)
             self._used_codes[jti] = exp
             heapq.heappush(self._used_codes_heap, (exp, jti))
+        return True
+
+    def _mark_refresh_used(self, jti: str, exp: int) -> bool:
+        now = int(self._now())
+        with self._code_lock:
+            while self._used_refresh_heap and self._used_refresh_heap[0][0] <= now:
+                expiry, key = heapq.heappop(self._used_refresh_heap)
+                if self._used_refresh_tokens.get(key) == expiry:
+                    self._used_refresh_tokens.pop(key, None)
+            if jti in self._used_refresh_tokens:
+                return False
+            while len(self._used_refresh_tokens) >= self._MAX_USED_REFRESH and self._used_refresh_heap:
+                expiry, key = heapq.heappop(self._used_refresh_heap)
+                if self._used_refresh_tokens.get(key) == expiry:
+                    self._used_refresh_tokens.pop(key, None)
+            self._used_refresh_tokens[jti] = exp
+            heapq.heappush(self._used_refresh_heap, (exp, jti))
         return True
 
     def _check_refresh_rate(self, client_id: str) -> None:
@@ -454,6 +509,7 @@ class OAuthProvider:
     _LOGIN_WINDOW = 15 * 60
 
     def _check_password(self, address: str, password: object) -> None:
+        addr_key = normalize_rate_limit_key(address)
         with self._lock:
             now = int(self._now())
             cutoff = now - self._LOGIN_WINDOW
@@ -464,17 +520,17 @@ class OAuthProvider:
                     self._failed_logins[key] = recent
                 else:
                     del self._failed_logins[key]
-            if len(self._failed_logins.get(address, ())) >= 5:
+            if len(self._failed_logins.get(addr_key, ())) >= 5:
                 raise OAuthError("temporarily_unavailable", "该地址尝试过多，请稍后再试", 429)
             if len(self._global_failures) >= 50 and now < self._next_login_attempt:
                 raise OAuthError("temporarily_unavailable", "授权请求过多，请稍后再试", 429)
             self._next_login_attempt = now + 60
             if hmac.compare_digest(str(password).encode(), self.password.encode()):
-                self._failed_logins.pop(address, None)
+                self._failed_logins.pop(addr_key, None)
                 return
-            if address not in self._failed_logins and len(self._failed_logins) >= self._MAX_FAILED_IPS:
-                self._failed_logins.pop(next(iter(self._failed_logins)))
-            self._failed_logins.setdefault(address, []).append(now)
+            if addr_key not in self._failed_logins and len(self._failed_logins) >= self._MAX_FAILED_IPS:
+                _evict_failed_login_slot(self._failed_logins, self._MAX_FAILED_IPS)
+            self._failed_logins.setdefault(addr_key, []).append(now)
             self._global_failures.append(now)
             raise OAuthError("access_denied", "密码错误", 200, show_form=True)
 
@@ -517,6 +573,10 @@ class OAuthProvider:
         client_id = params.get("client_id", "")
         if self.verify_client(client_id) is None:
             raise OAuthError("invalid_client", "unknown or expired client_id", 401)
+        resource = params.get("resource")
+        if resource not in (None, ""):
+            if not isinstance(resource, str) or resource not in {self.resource, self.public_url}:
+                raise OAuthError("invalid_target", "invalid resource")
         if grant_type == "authorization_code":
             claims = self._verify_token(params.get("code", ""), "code")
             if claims is None or claims.get("aud") != self.resource:
@@ -553,7 +613,7 @@ class OAuthProvider:
                 raise OAuthError("invalid_grant", "refresh_token scope is no longer permitted")
             jti = str(claims.get("jti", ""))
             self._check_refresh_rate(client_id)
-            if not jti or not self._mark_code_used(f"refresh:{jti}", int(claims["exp"])):
+            if not jti or not self._mark_refresh_used(jti, int(claims["exp"])):
                 raise OAuthError("invalid_grant", "refresh_token has already been used")
             scope = " ".join(item for item in self.scopes if item in granted)
             return self._token_pair(client_id, scope)
@@ -578,7 +638,7 @@ class OAuthProvider:
         if WRITE_SCOPE in scope_set(scope) and confirm_write != "yes":
             raise OAuthError("access_denied", "请先勾选写入权限确认", 200, show_form=True)
         self._check_password(address, password)
-        code = self.issue_authorization_code(params)
+        code = self._sign_authorization_code(params, scope)
         query = [("code", code)]
         if "state" in params:
             query.append(("state", str(params["state"])))

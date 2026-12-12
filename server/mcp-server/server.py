@@ -11,9 +11,10 @@ from Rainlxyl/netease-music-mcp-safe (MIT). See NOTICE.md.
 
 License: MIT
 """
-import argparse, http.server, ipaddress, json, os, re, ssl, sys, urllib.request, urllib.parse, urllib.error, threading, uuid, time, logging
-import base64, hashlib, hmac, math, queue, secrets, socket, sqlite3, string, socketserver
+import argparse, http.client, http.server, ipaddress, json, os, re, ssl, sys, urllib.request, urllib.parse, urllib.error, threading, uuid, time, logging
+import base64, errno, hashlib, hmac, math, queue, secrets, socket, sqlite3, string, socketserver
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from html import escape as html_escape
@@ -76,7 +77,7 @@ from recommender import (
 )
 from together.lyrics import lines_at, timed_lines
 
-VERSION = "5.2.2"
+VERSION = "5.3.0"
 
 # --- .env loading ---
 _DOTENV_PATH = None
@@ -88,17 +89,35 @@ def resolve_env_path():
     here = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(os.path.dirname(os.path.dirname(here)), '.env')
 
+def _safe_dotenv_candidate(path):
+    """True when path is a regular file and not world-writable on POSIX."""
+    try:
+        if not os.path.isfile(path):
+            return False
+        if os.name == "posix" and (os.stat(path).st_mode & 0o002):
+            return False
+        return True
+    except OSError:
+        return False
+
 def _load_dotenv():
     """Load KEY=VALUE lines from a .env file; variables already in the environment win.
 
-    Done here instead of `export $(cat .env | xargs)`: a Cookie value contains spaces
-    and ';', which that shell idiom splits apart, silently dropping __csrf.
+    Never reads os.getcwd() automatically so launching from an untrusted working
+    directory cannot inject MCP_ALLOW_UNAUTHENTICATED or redirect MCP_MUSIC_DB.
     """
     global _DOTENV_PATH
-    here = os.path.dirname(os.path.abspath(__file__))
-    for base in (os.getcwd(), os.path.dirname(os.path.dirname(here)), here):
-        path = os.path.join(base, '.env')
-        if not os.path.isfile(path):
+    explicit = os.environ.get("MCP_ENV_FILE", "").strip()
+    if explicit:
+        candidates = (os.path.abspath(os.path.expanduser(explicit)),)
+    else:
+        here = os.path.dirname(os.path.abspath(__file__))
+        candidates = (
+            os.path.join(os.path.dirname(os.path.dirname(here)), '.env'),
+            os.path.join(here, '.env'),
+        )
+    for path in candidates:
+        if not _safe_dotenv_candidate(path):
             continue
         _DOTENV_PATH = path
         for key, value in _read_env_file(path).items():
@@ -111,16 +130,17 @@ def _read_env_file(path):
     values = {}
     try:
         with open(path, encoding='utf-8') as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith('#') or '=' not in line:
-                    continue
-                key, _, value = line.partition('=')
-                key, value = key.strip(), value.strip()
-                if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-                    value = value[1:-1]
-                if key:
-                    values[key] = value
+            raw_text = f.read()
+        for raw_line in raw_text.split('\n'):
+            line = raw_line.rstrip('\r').strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, _, value = line.partition('=')
+            key, value = key.strip(), value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                value = value[1:-1]
+            if key:
+                values[key] = value
     except OSError:
         pass
     return values
@@ -288,6 +308,7 @@ def _device_cookies():
 
 _COOKIE_OVERRIDE = threading.local()
 _COOKIE_STATE_LOCK = threading.Lock()
+_ENV_WRITE_LOCK = threading.Lock()
 _COOKIE_GENERATION = 0
 
 def _cookie_state():
@@ -308,9 +329,10 @@ def apply_netease_cookie(cookie_str, csrf="", persist=True, env_path=None,
     global NETEASE_COOKIE, NETEASE_CSRF, NETEASE_UID, _COOKIE_GENERATION
     cookie_str = (cookie_str or "").strip()
     csrf = (csrf or "").strip()
-    if not cookie_str or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in cookie_str):
+    if (not cookie_str or not cookie_str.isascii()
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in cookie_str)):
         raise ValueError("invalid cookie value")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in csrf):
+    if not csrf.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in csrf):
         raise ValueError("invalid csrf value")
     jar = _parse_cookie(cookie_str)
     next_csrf = "" if "__csrf" in jar else csrf
@@ -322,6 +344,7 @@ def apply_netease_cookie(cookie_str, csrf="", persist=True, env_path=None,
         NETEASE_CSRF = next_csrf
         NETEASE_UID = ""
         _COOKIE_GENERATION += 1
+        applied_gen = _COOKIE_GENERATION
         os.environ["NETEASE_COOKIE"] = cookie_str
         if next_csrf:
             os.environ["NETEASE_CSRF"] = next_csrf
@@ -336,43 +359,60 @@ def apply_netease_cookie(cookie_str, csrf="", persist=True, env_path=None,
             _STREAM_CACHE.clear()
         with _LYRIC_CACHE_LOCK:
             _LYRIC_CACHE.clear()
+        with _CATEGORY_SONGS_LOCK:
+            _CATEGORY_SONGS_CACHE.clear()
         _invalidate_account_caches()
-        if persist:
-            saved_path = save_cookie_to_env(env_path or resolve_env_path(), cookie_str, next_csrf)
+    if persist:
+        target_env = env_path or resolve_env_path()
+        with _ENV_WRITE_LOCK:
+            if _cookie_state()[2] == applied_gen:
+                saved_path = save_cookie_to_env(target_env, cookie_str, next_csrf)
     return saved_path
 
 def _active_cookie_and_csrf():
     """Return (cookie_str, csrf_fallback) consistently even across hot reloads."""
     override = getattr(_COOKIE_OVERRIDE, 'value', None)
     if override is not None:
-        return override, _COOKIE_OVERRIDE.csrf
+        return override, getattr(_COOKIE_OVERRIDE, 'csrf', '')
     cookie, csrf, _ = _cookie_state()
     return cookie, csrf
 
 class using_cookie:
     """Use the given credentials for requests in this thread until the block exits."""
-    def __init__(self, cookie, csrf=""):
+    def __init__(self, cookie, csrf="", *, generation=None):
         self.cookie = cookie
         self.csrf = csrf
+        self.generation = generation
 
     def __enter__(self):
-        self.previous = getattr(_COOKIE_OVERRIDE, 'value', None), getattr(_COOKIE_OVERRIDE, 'csrf', '')
+        self.previous = (
+            getattr(_COOKIE_OVERRIDE, 'value', None),
+            getattr(_COOKIE_OVERRIDE, 'csrf', ''),
+            getattr(_COOKIE_OVERRIDE, 'generation', None),
+        )
         _COOKIE_OVERRIDE.value = self.cookie
         _COOKIE_OVERRIDE.csrf = self.csrf
+        _COOKIE_OVERRIDE.generation = self.generation
         return self
 
     def __exit__(self, *exc):
-        _COOKIE_OVERRIDE.value, _COOKIE_OVERRIDE.csrf = self.previous
+        _COOKIE_OVERRIDE.value, _COOKIE_OVERRIDE.csrf, _COOKIE_OVERRIDE.generation = self.previous
         return False
 
 @contextmanager
 def _pinned_netease_cookie():
     """Keep multi-step writes on one account, including a possible route fallback."""
-    if getattr(_COOKIE_OVERRIDE, 'value', None) is not None:
-        yield None
+    override = getattr(_COOKIE_OVERRIDE, 'value', None)
+    if override is not None:
+        pinned_gen = getattr(_COOKIE_OVERRIDE, 'generation', None)
+        if pinned_gen is not None:
+            yield pinned_gen
+            return
+        cookie, _, cur_gen = _cookie_state()
+        yield cur_gen if (override and override == cookie) else None
         return
     cookie, csrf, generation = _cookie_state()
-    with using_cookie(cookie, csrf):
+    with using_cookie(cookie, csrf, generation=generation):
         yield generation
 
 def build_cookie_header():
@@ -410,24 +450,38 @@ def _netease_result(value):
         return {"code": -1, "error": "Invalid response from NetEase"}
     return value
 
+_MAX_API_JSON_BYTES = 8 * 1024 * 1024
+
+def _read_bounded_bytes(resp, max_bytes=_MAX_API_JSON_BYTES):
+    data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("Upstream response exceeded size limit")
+    return data
+
 def _http_error_result(path, e):
-    """Turn an HTTPError into a result dict that keeps NetEase's own error body."""
+    """Turn an HTTPError into a result dict that keeps structured NetEase error codes without echoing raw HTML."""
     try:
         with e:
-            raw = e.read().decode('utf-8', 'replace')
+            raw = e.read(16384).decode('utf-8', 'replace')
     except Exception:
         raw = ''
     logger.error("NetEase HTTP %s [%s]", e.code, path.split('?', 1)[0])
     try:
         body = json.loads(raw)
         if isinstance(body, dict):
-            if type(body.get('code')) is not int or body['code'] == 200:
-                body['code'] = e.code
-            body['http_status'] = e.code
-            return body
+            safe_body = {
+                k: body[k]
+                for k in ('code', 'msg', 'message')
+                if k in body and isinstance(body[k], (int, str))
+            }
+            if type(safe_body.get('code')) is not int or safe_body['code'] == 200:
+                safe_body['code'] = e.code
+            safe_body['http_status'] = e.code
+            return safe_body
     except ValueError:
         pass
-    return {"code": e.code, "error": f"HTTP {e.code}: {e.reason}", "body": raw[:300]}
+    reason = _safe_header_value(str(getattr(e, 'reason', '') or ''), max_len=120) or "HTTP Error"
+    return {"code": e.code, "http_status": e.code, "error": f"HTTP {e.code}: {reason}"}
 
 # --- NetEase API Helper ---
 _SSL_CONTEXT = None
@@ -500,6 +554,23 @@ def _safe_header_value(value, max_len=256):
     return value.strip()
 
 
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_USE = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
+def _is_public_unicast_ip(addr):
+    """True only for globally routable unicast IPs (blocking multicast, mapped IPv4, and private NAT64)."""
+    if isinstance(addr, str):
+        addr = ipaddress.ip_address(addr)
+    if addr.version == 6:
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        elif addr in _NAT64_WELL_KNOWN or addr in _NAT64_LOCAL_USE:
+            embedded = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+            return bool(embedded.is_global and not embedded.is_multicast)
+    return bool(addr.is_global and not addr.is_multicast)
+
+
 def _valid_media_url(url):
     """True only for plain HTTP/HTTPS media URLs with a public hostname and no userinfo."""
     if (not isinstance(url, str) or not url or not url.isascii()
@@ -516,6 +587,8 @@ def _valid_media_url(url):
             or parsed.username is not None or parsed.password is not None):
         return False
     if not ALLOW_PRIVATE_MEDIA:
+        if port not in (None, 80, 443):
+            return False
         host = parsed.hostname.lower().rstrip('.')
         if not host or '%' in host or '\\' in host:
             return False
@@ -531,40 +604,135 @@ def _valid_media_url(url):
                 if ':' not in host and '.' not in host:
                     return False
             else:
-                if not ipaddress.IPv4Address(packed).is_global:
+                if not _is_public_unicast_ip(ipaddress.IPv4Address(packed)):
                     return False
         else:
-            if not address.is_global:
+            if not _is_public_unicast_ip(address):
                 return False
     return True
+
+
+def _resolve_validated_media_targets(host, port):
+    """Resolve host:port once and verify every returned IP is public unicast."""
+    clean_host = (host or "").strip().strip("[]").lower().rstrip(".")
+    try:
+        infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise urllib.error.URLError(f"Could not resolve media host: {type(exc).__name__}") from None
+    if not infos:
+        raise urllib.error.URLError("Could not resolve media host")
+    if not ALLOW_PRIVATE_MEDIA:
+        for _, _, _, _, sockaddr in infos:
+            ip_str = sockaddr[0].split("%", 1)[0]
+            try:
+                addr = ipaddress.ip_address(ip_str)
+            except ValueError:
+                raise urllib.error.URLError("Refused non-IP media target") from None
+            if not _is_public_unicast_ip(addr):
+                raise urllib.error.URLError("Refused private or non-global media address")
+    return infos
 
 
 def _check_media_host_dns(url):
     """Verify at connect/redirect time that all resolved IPs for a media host are globally routable."""
     if ALLOW_PRIVATE_MEDIA:
-        return
+        return []
     parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").lower().rstrip(".")
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise urllib.error.URLError(f"Could not resolve media host: {type(exc).__name__}") from None
-    if not infos:
-        raise urllib.error.URLError("Could not resolve media host")
-    for _, _, _, _, sockaddr in infos:
-        ip_str = sockaddr[0].split("%", 1)[0]
+    return _resolve_validated_media_targets(host, port)
+
+
+def _connect_pinned_socket(host, port, timeout, source_address):
+    """Resolve once, validate every IP against SSRF rules, and connect directly to the validated sockaddr."""
+    infos = _resolve_validated_media_targets(host, port)
+    last_err = None
+    for af, socktype, proto, _, sa in infos:
+        sock = None
         try:
-            addr = ipaddress.ip_address(ip_str)
-        except ValueError:
-            raise urllib.error.URLError("Refused non-IP media target") from None
-        if not addr.is_global:
-            raise urllib.error.URLError("Refused private or non-global media address")
+            sock = socket.socket(af, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return sock
+        except OSError as err:
+            last_err = err
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if last_err is not None:
+        raise last_err
+    raise OSError("getaddrinfo returns an empty list")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that eliminates DNS-rebinding TOCTOU by connecting directly to the validated IP."""
+    def connect(self):
+        if self._tunnel_host:
+            if not ALLOW_PRIVATE_MEDIA:
+                _resolve_validated_media_targets(self._tunnel_host, self._tunnel_port or 80)
+            return super().connect()
+        self.sock = _connect_pinned_socket(self.host, self.port, self.timeout, self.source_address)
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError as exc:
+            if exc.errno != errno.ENOPROTOOPT:
+                raise
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that pins the validated IP on connect while preserving TLS SNI/hostname verification."""
+    def connect(self):
+        if self._tunnel_host:
+            if not ALLOW_PRIVATE_MEDIA:
+                _resolve_validated_media_targets(self._tunnel_host, self._tunnel_port or 443)
+            return super().connect()
+        raw_sock = _connect_pinned_socket(self.host, self.port, self.timeout, self.source_address)
+        try:
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError as exc:
+            if exc.errno != errno.ENOPROTOOPT:
+                raw_sock.close()
+                raise
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+            raise
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PinnedHTTPConnection, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(
+            _PinnedHTTPSConnection, req,
+            context=self._context, check_hostname=self._check_hostname,
+        )
+
+
+def _pinned_https_handler():
+    return _PinnedHTTPSHandler(context=_ssl_context())
 
 
 class _NetEaseRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Never forward NetEase account cookies across redirects to untrusted origins."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
         if not _trusted_netease_url(newurl):
             raise urllib.error.URLError("Refused redirect to untrusted origin")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -572,9 +740,13 @@ class _NetEaseRedirectHandler(urllib.request.HTTPRedirectHandler):
 class _MediaRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Only allow HTTP/HTTPS redirects for the media proxy (never file://, ftp://, or private hosts)."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
         if not _valid_media_url(newurl):
             raise urllib.error.URLError("Refused redirect to unsupported media URL")
-        _check_media_host_dns(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 def _build_strict_opener(*handlers):
@@ -599,15 +771,14 @@ def _netease_urlopen(req, timeout=15):
     return opener.open(req, timeout=timeout)
 
 def _media_urlopen(req, timeout=20):
-    """Open an unauthenticated media CDN request (HTTP/HTTPS only)."""
+    """Open an unauthenticated media CDN request (HTTP/HTTPS only, single-lookup IP-pinned)."""
     url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
     if not _valid_media_url(url):
         raise urllib.error.URLError("Unsupported media URL")
-    _check_media_host_dns(url)
     opener = _build_strict_opener(
         urllib.request.ProxyHandler(),
-        urllib.request.HTTPHandler(),
-        urllib.request.HTTPSHandler(context=_ssl_context()),
+        _PinnedHTTPHandler(),
+        _pinned_https_handler(),
         _MediaRedirectHandler(),
         urllib.request.HTTPDefaultErrorHandler(),
         urllib.request.HTTPErrorProcessor(),
@@ -631,12 +802,12 @@ def netease_request(path, data=None, method='POST', *, timeout=15):
             body = None
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         with _netease_urlopen(req, timeout=timeout) as resp:
-            return _netease_result(json.loads(resp.read()))
+            return _netease_result(json.loads(_read_bounded_bytes(resp)))
     except urllib.error.HTTPError as e:
         return _http_error_result(path, e)
     except Exception as e:
         logger.error("NetEase API error [%s]: %s", path.split('?', 1)[0], type(e).__name__)
-        return {"code": -1, "error": str(e)}
+        return {"code": -1, "error": f"{type(e).__name__}: upstream request failed"}
 
 # --- weapi Encryption (pure Python, zero dependencies) ---
 # Some endpoints (e.g. playlist creation) now reject plain /api/ requests.
@@ -743,12 +914,12 @@ def _weapi_request(path, payload=None):
         req = urllib.request.Request(url, data=body, headers=headers, method='POST')
         with _netease_urlopen(req, timeout=15) as resp:
             set_cookies = resp.headers.get_all('Set-Cookie') or []
-            return _netease_result(json.loads(resp.read())), set_cookies
+            return _netease_result(json.loads(_read_bounded_bytes(resp))), set_cookies
     except urllib.error.HTTPError as e:
         return _http_error_result(f'/weapi{path}', e), []
     except Exception as e:
         logger.error("NetEase weapi error [%s]: %s", path.split('?', 1)[0], type(e).__name__)
-        return {"code": -1, "error": str(e)}, []
+        return {"code": -1, "error": f"{type(e).__name__}: upstream request failed"}, []
 
 def netease_weapi(path, payload=None):
     """Make an authenticated weapi (encrypted) request. path like '/playlist/create'."""
@@ -777,14 +948,16 @@ def eapi_encrypt(api_path, payload):
 
 def netease_eapi(api_path, payload=None):
     """Make an eapi request. api_path like '/api/listen/together/heartbeat'."""
-    jar = _parse_cookie(current_cookie())
+    cookie_str, csrf_fallback = _active_cookie_and_csrf()
+    jar = _parse_cookie(cookie_str)
+    csrf_val = jar.get('__csrf') or csrf_fallback or ''
     device = _device_cookies()
     now_ms = int(time.time() * 1000)
     header = {
         'osver': jar.get('osver', device['osver']), 'deviceId': _EAPI_DEVICE_ID,
         'os': jar.get('os', device['os']), 'appver': jar.get('appver', device['appver']),
         'versioncode': '140', 'mobilename': '', 'buildver': str(now_ms)[:10],
-        'resolution': '1920x1080', '__csrf': get_csrf(), 'channel': jar.get('channel', device['channel']),
+        'resolution': '1920x1080', '__csrf': csrf_val, 'channel': jar.get('channel', device['channel']),
         'requestId': f'{now_ms}_{secrets.randbelow(1000):04d}',
     }
     if jar.get('MUSIC_U'):
@@ -800,20 +973,25 @@ def netease_eapi(api_path, payload=None):
         data = urllib.parse.urlencode(eapi_encrypt(api_path, body)).encode()
         req = urllib.request.Request(url, data=data, headers=headers, method='POST')
         with _netease_urlopen(req, timeout=15) as resp:
-            return _netease_result(json.loads(resp.read()))
+            return _netease_result(json.loads(_read_bounded_bytes(resp)))
     except urllib.error.HTTPError as e:
         return _http_error_result(f'/eapi{api_path[4:]}', e)
     except Exception as e:
         logger.error("NetEase eapi error [%s]: %s", api_path, type(e).__name__)
-        return {"code": -1, "error": str(e)}
+        return {"code": -1, "error": f"{type(e).__name__}: upstream request failed"}
 
 # Codes meaning "the gateway refused this route/format" (worth trying the other route),
 # as opposed to business errors such as 502 "song already in playlist".
 _ROUTE_FAILURES = {-1, 400, 403, 404, 405}
 
 def _write_outcome_unknown(result):
+    if not isinstance(result, dict):
+        return False
     status = result.get('http_status')
-    return result['code'] in (-1, 408, 504) or (type(status) is int and 500 <= status < 600)
+    if result.get('code') in (-1, 408, 504) or (type(status) is int and 500 <= status < 600):
+        return True
+    legacy = result.get('legacy')
+    return isinstance(legacy, dict) and _write_outcome_unknown(legacy)
 
 def write_call(path, payload):
     """Write operation: encrypted weapi first, then the old plain /api/ route as fallback.
@@ -855,14 +1033,27 @@ def read_call(path, payload=None, legacy_get=None):
 _UID_CACHE = {}
 _UID_CACHE_LOCK = threading.Lock()
 
+def _is_primary_account_context():
+    """Return (is_primary, generation, configured_uid) atomically."""
+    override = getattr(_COOKIE_OVERRIDE, 'value', None)
+    pinned_gen = getattr(_COOKIE_OVERRIDE, 'generation', None)
+    with _COOKIE_STATE_LOCK:
+        if override is None:
+            return True, _COOKIE_GENERATION, NETEASE_UID
+        if pinned_gen is not None:
+            is_primary = (pinned_gen == _COOKIE_GENERATION and override == NETEASE_COOKIE)
+            return is_primary, (_COOKIE_GENERATION if is_primary else None), (NETEASE_UID if is_primary else "")
+        if override and override == NETEASE_COOKIE:
+            return True, _COOKIE_GENERATION, NETEASE_UID
+        return False, None, ""
+
 def get_uid():
     """Logged-in user id: NETEASE_UID if set, else looked up once and cached."""
-    if getattr(_COOKIE_OVERRIDE, 'value', None) is not None:
+    is_primary, generation, configured_uid = _is_primary_account_context()
+    if not is_primary:
         return _lookup_uid()
-    with _COOKIE_STATE_LOCK:
-        if NETEASE_UID:
-            return NETEASE_UID
-        generation = _COOKIE_GENERATION
+    if configured_uid:
+        return configured_uid
     with _UID_CACHE_LOCK:
         cached = _UID_CACHE.get('uid')
         if cached and cached[0] == generation:
@@ -913,10 +1104,8 @@ _STREAM_CACHE_LOCK = threading.Lock()
 _STREAM_CACHE_TTL = 5 * 60
 
 def _account_cache_generation():
-    if getattr(_COOKIE_OVERRIDE, 'value', None) is not None:
-        return None
-    with _COOKIE_STATE_LOCK:
-        return _COOKIE_GENERATION
+    is_primary, generation, _ = _is_primary_account_context()
+    return generation if is_primary else None
 
 def _bounded_int(value, default, low, high):
     """Parse an optional numeric parameter and clamp it to [low, high]."""
@@ -976,7 +1165,9 @@ def resolve_song_url(song_id, level="standard"):
             cached = _STREAM_CACHE.get(cache_key)
             if (isinstance(cached, tuple) and len(cached) == 2
                     and cached[0] == generation and cached[1].get("expires", 0) > now):
-                return dict(cached[1])
+                hit = dict(cached[1])
+                hit["expires_in"] = max(1, int(hit["expires"] - now))
+                return hit
     encoded_ids = urllib.parse.quote(json.dumps([song_id]))
     encode_type = "flac" if level in ("lossless", "hires") else "mp3"
     attempts = (
@@ -1134,6 +1325,8 @@ def search_song(params):
     query = raw_query.strip() if isinstance(raw_query, str) else ''
     if not query:
         return {"error": "query required"}
+    if len(query) > 200:
+        return {"error": "query must be 200 characters or fewer"}
     limit = _bounded_int(params.get('limit'), 5, 1, 10)
     songs, _, error = _search_results(query, limit, 1, 'songs', 'songCount')
     if error:
@@ -1150,6 +1343,8 @@ def play_music(params):
     query = raw_query.strip() if isinstance(raw_query, str) else ''
     if not query:
         return {"error": "query required"}
+    if len(query) > 200:
+        return {"error": "query must be 200 characters or fewer"}
     songs, _, error = _search_results(query, 1, 1, 'songs', 'songCount')
     if error:
         return error
@@ -1409,12 +1604,16 @@ def list_my_playlists(params):
         output.append(f"ID:{p['id']} | {p.get('name') or '?'} | {p.get('trackCount', 0)} songs ({owner}){vis}{suffix}")
     return {"playlists": output}
 
-def _parse_song_id_list(value):
-    """Parse a comma-separated song ID list, returning None if any item is invalid."""
-    if value in (None, '') or isinstance(value, bool):
+def _parse_song_id_list(value, *, max_items=500):
+    """Parse a comma-separated song ID list, returning None if any item is invalid or exceeds max_items."""
+    if value in (None, '') or isinstance(value, (bool, list, dict)):
         return None
-    ids = [_positive_int(part.strip()) for part in str(value).split(',') if part.strip()]
-    if not ids or any(song_id is None for song_id in ids):
+    raw_parts = str(value).split(',', max_items + 2)
+    parts = [part.strip() for part in raw_parts if part.strip()]
+    if not parts or len(parts) > max_items:
+        return None
+    ids = [_positive_int(part) for part in parts]
+    if any(song_id is None for song_id in ids):
         return None
     return ids
 
@@ -1433,11 +1632,7 @@ def _playlist_details(playlist_id):
         return None, {"error": "Invalid playlist detail returned by NetEase"}
     return playlist, None
 
-def _playlist_snapshot(playlist_id):
-    """Read and validate the entire ordered track list before a playlist edit."""
-    playlist, error = _playlist_details(playlist_id)
-    if error:
-        return None, error
+def _extract_playlist_snapshot_ids(playlist):
     count = playlist.get('trackCount')
     tracks = playlist.get('trackIds', playlist.get('tracks'))
     if type(count) is not int or count < 0 or not isinstance(tracks, list) or len(tracks) != count:
@@ -1447,17 +1642,37 @@ def _playlist_snapshot(playlist_id):
         return None, {"error": "NetEase returned an invalid playlist track ID"}
     return ids, None
 
-def _owned_playlist(playlist_id):
+def _playlist_snapshot(playlist_id):
+    """Read and validate the entire ordered track list before a playlist edit."""
     playlist, error = _playlist_details(playlist_id)
     if error:
         return None, error
+    return _extract_playlist_snapshot_ids(playlist)
+
+def _verify_playlist_owner(playlist):
     owner_id = _positive_int(playlist.get('userId'))
     creator_id = _positive_int(_object(playlist.get('creator')).get('userId'))
     uid = _positive_int(get_uid())
     owners = {owner for owner in (owner_id, creator_id) if owner is not None}
     if uid is None or owners != {uid}:
-        return None, {"error": "Could not verify that this playlist belongs to the active NetEase account"}
+        return {"error": "Could not verify that this playlist belongs to the active NetEase account"}
+    return None
+
+def _owned_playlist(playlist_id):
+    playlist, error = _playlist_details(playlist_id)
+    if error:
+        return None, error
+    owner_error = _verify_playlist_owner(playlist)
+    if owner_error:
+        return None, owner_error
     return playlist, None
+
+def _owned_playlist_snapshot(playlist_id):
+    """Verify ownership and read track snapshot in a single /api/v6/playlist/detail call."""
+    playlist, error = _owned_playlist(playlist_id)
+    if error:
+        return None, error
+    return _extract_playlist_snapshot_ids(playlist)
 
 _PLAYLIST_LOCKS = tuple(threading.Lock() for _ in range(64))
 
@@ -1508,13 +1723,14 @@ def _song_details(ids, *, strict=False):
     return [by_id[i] for i in ids if i in by_id]
 
 def get_playlist_songs(params):
-    """Get the songs in a playlist (up to `limit`, default 1000)."""
+    """Get the songs in a playlist (up to `limit`, default 1000, optional `offset`)."""
     raw_pid = params.get('playlist_id')
     if raw_pid in (None, ''):
         return {"error": "playlist_id required"}
     pid = _positive_int(raw_pid)
     if pid is None:
         return {"error": "playlist_id must be a positive integer"}
+    offset = _bounded_int(params.get('offset'), 0, 0, 100000)
     limit = _bounded_int(params.get('limit'), 1000, 1, 5000)
     playlist, error = _playlist_details(pid)
     if error:
@@ -1524,19 +1740,25 @@ def get_playlist_songs(params):
     if track_ids is None and tracks is None:
         return {"error": "Invalid playlist tracks returned by NetEase"}
     ids = [_positive_int(track['id']) for track in (track_ids if track_ids is not None else tracks)]
+    page = ids[offset:offset + limit]
     by_id = {_positive_int(track['id']): track for track in tracks or []}
-    missing = [song_id for song_id in ids[:limit] if song_id not in by_id]
-    by_id.update((_positive_int(song['id']), song) for song in _song_details(missing))
+    missing = [song_id for song_id in page if song_id not in by_id]
+    if missing:
+        by_id.update((_positive_int(song['id']), song) for song in _song_details(missing))
     output = []
-    for song_id in ids[:limit]:
+    for idx, song_id in enumerate(page, offset + 1):
         track = by_id.get(song_id)
         if track is not None:
             artists = _artist_names(track.get('ar'))
-            output.append(f"{len(output) + 1}. {track.get('name') or '?'} - {artists} (ID:{song_id})")
+            output.append(f"{idx}. {track.get('name') or '?'} - {artists} (ID:{song_id})")
     count = playlist.get('trackCount')
     total = max(len(ids), count) if type(count) is int else len(ids)
     out = {"name": playlist.get('name'), "total": total, "songs": output}
-    if total > len(output):
+    if offset > 0:
+        out["offset"] = offset
+    if offset > 0 and output:
+        out["note"] = f"Showing {offset + 1}-{offset + len(output)} of {total} songs"
+    elif total > len(output):
         out["note"] = f"Showing {len(output)} of {total} songs"
     return out
 
@@ -1561,6 +1783,8 @@ def create_playlist(params):
     name = raw_name.strip() if isinstance(raw_name, str) else ''
     if not name:
         return {"error": "name must be a non-empty string"}
+    if len(name) > 100:
+        return {"error": "name must be 100 characters or fewer"}
     raw_privacy = params.get('privacy', 0)
     if isinstance(raw_privacy, bool):
         return {"error": "privacy must be 0 (public) or 10 (private)"}
@@ -1571,11 +1795,16 @@ def create_playlist(params):
     if privacy not in (0, 10):
         return {"error": "privacy must be 0 (public) or 10 (private)"}
     raw_desc = params.get('description', '')
-    desc = '' if raw_desc is None else str(raw_desc)
+    if raw_desc is not None and not isinstance(raw_desc, str):
+        return {"error": "description must be a string"}
+    desc = '' if raw_desc is None else raw_desc
+    if len(desc) > 1000:
+        return {"error": "description must be 1000 characters or fewer"}
     with _pinned_netease_cookie():
         result = write_call('/playlist/create', {'name': name, 'privacy': str(privacy), 'type': 'NORMAL'})
         if result.get('code') != 200:
             return {"error": "Failed to create playlist", "detail": result}
+        _invalidate_owned_library_cache()
         playlist = result.get('playlist')
         raw_pid = result.get('id') or (playlist.get('id') if isinstance(playlist, dict) else None)
         pid = _positive_int(raw_pid)
@@ -1600,7 +1829,7 @@ def add_to_playlist(params):
     pid = _positive_int(raw_pid)
     if pid is None:
         return {"error": "playlist_id must be a positive integer"}
-    ids = _parse_song_id_list(song_ids)
+    ids = _parse_song_id_list(song_ids, max_items=500)
     if ids is None:
         return {"error": "song_ids must be comma-separated positive integers"}
     result = _write_playlist_tracks(pid, ids, 'add')
@@ -1617,7 +1846,7 @@ def remove_from_playlist(params):
     pid = _positive_int(raw_pid)
     if pid is None:
         return {"error": "playlist_id must be a positive integer"}
-    ids = _parse_song_id_list(song_ids)
+    ids = _parse_song_id_list(song_ids, max_items=500)
     if ids is None:
         return {"error": "song_ids must be comma-separated positive integers"}
     result = _write_playlist_tracks(pid, ids, 'del')
@@ -1629,25 +1858,46 @@ def like_song(params):
     """Like or unlike a song."""
     raw_song_id = params.get('song_id')
     raw_like = params.get('like')
-    like = True if raw_like is None else str(raw_like).lower() == 'true'
+    if raw_like is None:
+        like = True
+    elif isinstance(raw_like, bool):
+        like = raw_like
+    elif isinstance(raw_like, str) and raw_like.strip().lower() in ('true', 'false'):
+        like = raw_like.strip().lower() == 'true'
+    else:
+        return {"error": "like must be a boolean"}
     if raw_song_id in (None, ''):
         return {"error": "song_id required"}
     song_id = _positive_int(raw_song_id)
     if song_id is None:
         return {"error": "song_id must be a positive integer"}
-    csrf = urllib.parse.quote(get_csrf(), safe="")
-    result = netease_request(f'/api/song/like?trackId={song_id}&like={str(like).lower()}&csrf_token={csrf}', method='GET')
-    if not result or result.get('code') != 200:
-        return {"error": "Failed to like/unlike song", "detail": result}
+    with _pinned_netease_cookie():
+        csrf = urllib.parse.quote(get_csrf(), safe="")
+        result = netease_request(
+            f'/api/song/like?trackId={song_id}&like={str(like).lower()}&csrf_token={csrf}',
+            method='GET',
+        )
+        if isinstance(result, dict) and result.get('code') in _ROUTE_FAILURES:
+            weapi_res = netease_weapi('/song/like', {'trackId': str(song_id), 'like': like})
+            if _object(weapi_res).get('code') == 200:
+                result = weapi_res
+        if not result or result.get('code') != 200:
+            return {"error": "Failed to like/unlike song", "detail": result}
+        _invalidate_owned_library_cache()
     action = "Liked" if like else "Unliked"
-    _record_implicit_action(_CORE_REF, "like" if like else "dislike", [song_id])
+    if like:
+        _record_implicit_action(_CORE_REF, "like", [song_id])
     return {"status": f"{action} song {song_id}"}
 
 def update_playlist_description(params):
     """Update a playlist's description."""
     pid = _positive_int(params.get('playlist_id'))
     raw_desc = params.get('description', '')
-    desc = '' if raw_desc is None else str(raw_desc)
+    if raw_desc is not None and not isinstance(raw_desc, str):
+        return {"error": "description must be a string"}
+    desc = '' if raw_desc is None else raw_desc
+    if len(desc) > 1000:
+        return {"error": "description must be 1000 characters or fewer"}
     if not pid:
         return {"error": "playlist_id must be a positive integer"}
     with _playlist_lock(pid), _pinned_netease_cookie():
@@ -1683,7 +1933,7 @@ def reorder_playlist_tracks(params):
     pid = _positive_int(raw_pid)
     if pid is None:
         return {"error": "playlist_id must be a positive integer"}
-    ids = _parse_song_id_list(song_ids)
+    ids = _parse_song_id_list(song_ids, max_items=10000)
     if ids is None:
         return {"error": "song_ids must be comma-separated positive integers"}
     generation = _account_cache_generation()
@@ -1882,7 +2132,7 @@ def move_playlist_tracks(params):
     pid = _positive_int(params.get('playlist_id'))
     if pid is None:
         return {"error": "playlist_id must be a positive integer"}
-    moving_ids = _parse_song_id_list(params.get('song_ids'))
+    moving_ids = _parse_song_id_list(params.get('song_ids'), max_items=10000)
     if moving_ids is None:
         return {"error": "song_ids must be comma-separated positive integers"}
     if len(set(moving_ids)) != len(moving_ids):
@@ -1988,7 +2238,7 @@ def merge_playlists(params):
     target_id = _positive_int(params.get('target_playlist_id'))
     if target_id is None:
         return {"error": "target_playlist_id must be a positive integer"}
-    source_ids = _parse_song_id_list(params.get('source_playlist_ids'))
+    source_ids = _parse_song_id_list(params.get('source_playlist_ids'), max_items=50)
     if source_ids is None:
         return {"error": "source_playlist_ids must be comma-separated positive integers"}
     if len(source_ids) > 20:
@@ -2014,10 +2264,15 @@ def merge_playlists(params):
     if not added:
         return {"target_playlist_id": target_id, "sources": loaded_sources,
                 "added": 0, "skipped_duplicates": skipped, "status": "no new songs"}
-    result = _write_playlist_tracks(target_id, added, 'add',
-                                    previous_ids=target_ids, expected_generation=generation)
-    if result.get('code') != 200:
-        return {"error": "Failed to merge playlists", "detail": result}
+    expected_ids = list(target_ids)
+    for start in range(0, len(added), 500):
+        chunk = added[start:start + 500]
+        result = _write_playlist_tracks(target_id, chunk, 'add',
+                                        previous_ids=expected_ids if start == 0 else None,
+                                        expected_generation=generation)
+        if result.get('code') != 200:
+            return {"error": "Failed to merge playlists", "detail": result, "added_before_error": start}
+        expected_ids.extend(chunk)
     return {"target_playlist_id": target_id, "sources": loaded_sources,
             "added": len(added), "skipped_duplicates": skipped,
             "total": len(target_ids) + len(added), "status": "merged"}
@@ -2192,11 +2447,14 @@ def get_song_url(params):
     song_id = _positive_song_id(raw_song_id)
     if song_id is None:
         return {"error": "song_id must be a positive integer"}
-    level = str(params.get('level', 'standard'))
+    raw_level = params.get('level')
+    level = 'standard' if raw_level is None else str(raw_level)
     if level not in AUDIO_LEVELS:
         return {"error": f"level must be one of: {', '.join(AUDIO_LEVELS)}"}
-    title = str(params.get('title', ''))[:200]
-    artist = str(params.get('artist', ''))[:200]
+    raw_title = params.get('title')
+    raw_artist = params.get('artist')
+    title = ('' if raw_title is None else str(raw_title))[:200]
+    artist = ('' if raw_artist is None else str(raw_artist))[:200]
     out = {"song_id": song_id}
     out.update(playback_payload(song_id, level, title, artist))
     if out.get('error'):
@@ -2206,9 +2464,11 @@ def get_song_url(params):
 def get_song_details(params):
     """Get detailed info for one or more songs (max 50)."""
     song_ids = params.get('song_ids', '')
-    if not song_ids:
+    if not song_ids or isinstance(song_ids, (bool, list, dict)):
         return {"error": "song_ids required (comma-separated)"}
-    raw_ids = [s.strip() for s in str(song_ids).split(',') if s.strip()][:50]
+    raw_ids = [s.strip() for s in str(song_ids).split(',', 52) if s.strip()]
+    if len(raw_ids) > 50:
+        return {"error": "song_ids accepts at most 50 comma-separated positive integers"}
     ids = [_positive_int(i) for i in raw_ids]
     if not ids or any(i is None for i in ids):
         return {"error": "song_ids must be comma-separated positive integers"}
@@ -2355,6 +2615,8 @@ def search_artist(params):
     query = raw_query.strip() if isinstance(raw_query, str) else ''
     if not query:
         return {"error": "query required"}
+    if len(query) > 200:
+        return {"error": "query must be 200 characters or fewer"}
     limit = _bounded_int(params.get('limit'), 5, 1, 20)
     artists, total, error = _search_results(query, limit, 100, 'artists', 'artistCount')
     if error:
@@ -2658,26 +2920,60 @@ def _song_artist_names(song):
     return [name.strip() for artist in artists
             if isinstance(name := artist.get('name'), str) and name.strip()]
 
+_CATEGORY_SONGS_CACHE = {}
+_CATEGORY_SONGS_LOCK = threading.Lock()
+_CATEGORY_SONGS_TTL = 900.0
+
 def _category_songs(genre):
-    """Read a small set of tracks attributed to NetEase's playlist category."""
+    """Read a small set of tracks attributed to NetEase's playlist category (cached 15m)."""
+    gen = _account_cache_generation()
+    now = time.monotonic()
+    if gen is not None:
+        with _CATEGORY_SONGS_LOCK:
+            cached = _CATEGORY_SONGS_CACHE.get((gen, genre))
+            if cached and cached[0] > now:
+                return list(cached[1])
     query = urllib.parse.urlencode({"cat": genre, "order": "hot", "limit": 3, "offset": 0})
     result = read_call('/playlist/list', {"cat": genre, "order": "hot", "limit": 3, "offset": 0, "total": True},
                        legacy_get=f'/api/playlist/list?{query}')
     playlists = _record_list(_object(result).get("playlists"), id_key="id")
     if _object(result).get("code") != 200 or playlists is None:
         return None
+    top_playlists = playlists[:3]
+    if not top_playlists:
+        return []
+    cookie, csrf = _active_cookie_and_csrf()
+    pinned_gen = getattr(_COOKIE_OVERRIDE, 'generation', None)
+
+    def _load_pl(pl):
+        pid = _positive_int(pl["id"])
+        with using_cookie(cookie, csrf, generation=pinned_gen):
+            detail, error = _playlist_details(pid)
+        return pl, pid, detail, error
+
+    if len(top_playlists) > 1:
+        with ThreadPoolExecutor(max_workers=len(top_playlists)) as pool:
+            loaded = list(pool.map(_load_pl, top_playlists))
+    else:
+        loaded = [_load_pl(top_playlists[0])]
     output = []
-    observed = not playlists
-    for playlist in playlists[:3]:
-        pid = _positive_int(playlist["id"])
-        detail, error = _playlist_details(pid)
+    observed = False
+    for playlist, pid, detail, error in loaded:
         if error:
             continue
         tracks = _record_list(detail.get("tracks"), id_key="id")
         if tracks is not None:
             observed = True
             output.extend((song, playlist.get("name"), pid) for song in tracks[:20])
-    return output if observed else None
+    if not observed:
+        return None
+    if gen is not None and output and _account_cache_generation() == gen:
+        with _CATEGORY_SONGS_LOCK:
+            _CATEGORY_SONGS_CACHE.pop((gen, genre), None)
+            _CATEGORY_SONGS_CACHE[(gen, genre)] = (now + _CATEGORY_SONGS_TTL, tuple(output))
+            while len(_CATEGORY_SONGS_CACHE) > 64:
+                _CATEGORY_SONGS_CACHE.pop(next(iter(_CATEGORY_SONGS_CACHE)))
+    return output
 
 def recommend_music(params, *, similar_only=False, exclude_ids=(), allow_feedback_write=True):
     """Build an explainable, self-evolving recommendation list with LLM co-reasoning support."""
@@ -2761,13 +3057,13 @@ def save_recommendations(params, *, expected_generation=None, before_write=None,
         with _playlist_lock(pid):
             if generation is not None and _cookie_state()[2] != generation:
                 return {"error": "NetEase credentials changed before adding songs.", "playlist_id": pid}
-            _, error = _owned_playlist(pid)
-            if error:
-                return dict(error, playlist_id=pid)
-            previous, error = _playlist_snapshot(pid)
-            if error:
-                return dict(error, playlist_id=pid)
-            existing = set(previous)
+            if target is None:
+                existing = set()
+            else:
+                previous, error = _owned_playlist_snapshot(pid)
+                if error:
+                    return dict(error, playlist_id=pid)
+                existing = set(previous)
             missing = [song_id for song_id in ids if song_id not in existing]
             if missing:
                 if generation is not None and _cookie_state()[2] != generation:
@@ -2791,21 +3087,36 @@ def save_recommendations(params, *, expected_generation=None, before_write=None,
     return {"playlist_id": pid, "status": "saved", "added": len(missing),
             "already_present": len(ids) - len(missing), "song_ids": ids}
 
+def _contains_listen_together(node, depth=0):
+    if depth > 6:
+        return False
+    if isinstance(node, dict):
+        return ("listenTogether" in node
+                or any(isinstance(k, str) and "listenTogether" in k for k in node)
+                or any(_contains_listen_together(v, depth + 1) for v in node.values()))
+    if isinstance(node, list):
+        return any(_contains_listen_together(item, depth + 1) for item in node[:16])
+    return isinstance(node, str) and "listenTogether" in node
+
 def _private_text(raw):
     """A private message's `msg` is JSON; pull out readable text and any song/invite."""
+    if isinstance(raw, str) and len(raw) > 65536:
+        raw = raw[:65536]
     try:
         body = json.loads(raw) if isinstance(raw, str) else (raw or {})
-    except ValueError:
-        return raw
+    except (ValueError, RecursionError):
+        return raw if isinstance(raw, str) else '[non-text message]'
     if not isinstance(body, dict):
         return str(body)
-    text = body.get('msg') or ''
-    song = body.get('song') or {}
+    raw_msg = body.get('msg')
+    text = raw_msg if isinstance(raw_msg, str) else ''
+    song = _object(body.get('song'))
     if song.get('name'):
         text = (text + ' ' if text else '') + f"[song: {song['name']} (ID:{song.get('id')})]"
-    if not text and 'listenTogether' in json.dumps(body, ensure_ascii=False):
+    if not text and _contains_listen_together(body):
         text = '[Listen Together invitation]'
-    return text or body.get('title') or '[non-text message]'
+    title = body.get('title')
+    return text or (title if isinstance(title, str) else '') or '[non-text message]'
 
 def get_private_messages(params):
     """Recent private-message conversations, or the history with one user."""
@@ -2820,8 +3131,8 @@ def get_private_messages(params):
         if result.get('code') != 200:
             return {"error": "Failed to get conversations", "detail": _with_hint(result)}
         out = []
-        for m in result.get('msgs') or []:
-            peer = m.get('fromUser') or {}
+        for m in (_record_list(result.get('msgs')) or []):
+            peer = _object(m.get('fromUser'))
             out.append({"user_id": peer.get('userId'), "nickname": peer.get('nickname'),
                         "last": _private_text(m.get('lastMsg')), "time": _fmt_time(m.get('lastMsgTime')),
                         "unread": m.get('newMsgCount', 0)})
@@ -2830,8 +3141,10 @@ def get_private_messages(params):
     if result.get('code') != 200:
         return {"error": "Failed to get messages", "detail": _with_hint(result)}
     out = []
-    for m in sorted(result.get('msgs') or [], key=lambda m: m.get('time') or 0):
-        sender = (m.get('fromUser') or {})
+    rows = _record_list(result.get('msgs')) or []
+    rows.sort(key=lambda m: m['time'] if isinstance(m.get('time'), (int, float)) and not isinstance(m.get('time'), bool) else 0)
+    for m in rows:
+        sender = _object(m.get('fromUser'))
         out.append({"from": sender.get('nickname') or sender.get('userId'), "text": _private_text(m.get('msg')),
                     "time": _fmt_time(m.get('time'))})
     return {"user_id": user_id, "messages": out}
@@ -3096,7 +3409,8 @@ def _run_music_workflow(workflow, options, *, exclude_ids=(), allow_feedback_wri
 
 def run_music_workflow(params, *, allow_feedback_write=True):
     """Run a discovery, liked-song organization, or listening-report workflow."""
-    workflow, options = params.get("workflow"), params.get("options", {})
+    raw_opts = params.get("options")
+    workflow, options = params.get("workflow"), ({} if raw_opts is None else raw_opts)
     error = _workflow_options(workflow, options)
     if error:
         return error
@@ -3115,7 +3429,8 @@ def _workflow_song_ids(workflow, result, group=None):
 
 def build_music_playlist(params):
     """Run a music workflow and save the selected output in one MCP call."""
-    workflow, options = params.get("workflow"), params.get("options", {})
+    raw_opts = params.get("options")
+    workflow, options = params.get("workflow"), ({} if raw_opts is None else raw_opts)
     if workflow not in ("discover", "organize_likes"):
         return {"error": "Building a playlist requires discover or organize_likes."}
     error = _workflow_options(workflow, options)
@@ -3187,9 +3502,17 @@ def _verified_playback_uid():
     return identity[0] if identity else None
 
 def _scheduled_workflow(scheduler, row, identity):
-    workflow, options = row["workflow"], json.loads(row["options"])
+    try:
+        options = json.loads(row["options"]) if row["options"] else {}
+    except (TypeError, ValueError):
+        return {"error": "Stored schedule options are corrupted."}
+    if not isinstance(options, dict):
+        return {"error": "Stored schedule options must be a JSON object."}
+    workflow = row["workflow"]
     if READ_ONLY or not AUTOMATION_ENABLED or scheduler.closed.is_set():
         return {"error": "Music automation has been disabled."}
+    if workflow == "discover" and not options.get("source_agent"):
+        options["source_agent"] = "scheduler"
     if workflow == "listening_report" and not options.get("date"):
         period = options.get("period", "month")
         previous, _, _ = period_bounds(period, None, TZ_OFFSET_HOURS)
@@ -3247,7 +3570,8 @@ def _create_music_schedule(identity, workflow, options, playlist_id, cadence, an
 
 def create_music_schedule(params):
     """Schedule a durable music workflow and optionally append its songs to an owned playlist."""
-    workflow, options = params.get("workflow"), params.get("options", {})
+    raw_opts = params.get("options")
+    workflow, options = params.get("workflow"), ({} if raw_opts is None else raw_opts)
     error = _workflow_options(workflow, options)
     if error:
         return error
@@ -3315,15 +3639,19 @@ def _start_host_playback(address):
     global HOST_PLAYER
     if not PLAYER_ENABLED or READ_ONLY:
         return
-    host, port = address
-    host = "127.0.0.1" if host == "0.0.0.0" else host
+    host, port = address[0], address[1]
+    if host == "0.0.0.0":
+        host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
 
     def source_for(song_id, level):
         resolved = resolve_song_url(song_id, level)
         if resolved.get("error"):
             raise PlaybackError(resolved["error"])
         token = STREAM_SIGNER.sign(song_id, level, ttl=86400)
-        url = f"http://{host}:{port}/stream/{song_id}?token={urllib.parse.quote(token)}"
+        url = f"http://{host_fmt}:{port}/stream/{song_id}?token={urllib.parse.quote(token)}"
         media = {"free_trial": bool(resolved.get("free_trial")),
                  "resolved_level": resolved.get("level") or level}
         return url, media
@@ -3829,7 +4157,7 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "get_playlist_songs", "description": "Get the songs in a playlist, in order (big playlists included).",
      "annotations": _RO_ANNOT,
-     "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "limit": {"type": "integer", "description": "Max songs (default 1000, max 5000)"}}, "required": ["playlist_id"]}},
+     "inputSchema": {"type": "object", "properties": {"playlist_id": {"type": "integer", "description": "Playlist ID"}, "offset": {"type": "integer", "description": "Start offset (default 0)"}, "limit": {"type": "integer", "description": "Max songs (default 1000, max 5000)"}}, "required": ["playlist_id"]}},
     {"name": "get_private_radar", "description": "Get the songs in your Private Radar (private personalised playlist).",
      "annotations": _RO_ANNOT,
      "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Max songs (default 100, max 5000)"}, "playlist_id": {"type": "integer", "description": "Override the radar playlist ID (optional)"}}}},
@@ -4077,11 +4405,13 @@ TOOLS = [
                }, read_only=True),
     _tool_spec("get_feedback_history", "Query the unified multi-agent feedback audit ledger with feedback_id, cached song title, "
                "request_id, impression_id, action, rating, scope, reason_tags, note, source_agent, source_channel, origin, "
-               "event_origin, incremental since_feedback_id cursor sync, exclude_source_agent, and pagination.", {
+               "event_origin, incremental since_feedback_id / since_updated_at cursor sync, exclude_source_agent, and pagination.", {
                    "since": {"type": "string", "description": "Unix timestamp or ISO-8601 start time."},
                    "until": {"type": "string", "description": "Unix timestamp or ISO-8601 end time."},
                    "since_feedback_id": {"type": "integer", "minimum": 0,
                                          "description": "Incremental cursor: return feedback rows with feedback_id > since_feedback_id (ascending)."},
+                   "since_updated_at": {"type": ["number", "string"],
+                                        "description": "Revision-aware cursor (Unix timestamp or ISO-8601): return rows created or updated strictly after this timestamp."},
                    "song_id": {"type": "integer", "minimum": 1},
                    "request_id": {"type": "string", "maxLength": 80},
                    "impression_id": {"type": "string", "maxLength": 80},
@@ -4349,6 +4679,22 @@ _PLAYBACK_ARTWORK_TOOLS = frozenset({
     "play_song", "get_app_playback_link", "next_song", "previous_song", "get_playback_state",
 })
 
+def _principal_key(auth):
+    """Stable caller identity for session isolation across OAuth token refreshes."""
+    if not isinstance(auth, dict):
+        return None
+    kind = str(auth.get("kind") or "")
+    if kind == "oauth":
+        cid = _object(auth.get("claims")).get("client_id")
+        return ("oauth", str(cid or ""))
+    return (kind, "")
+
+def _should_record_play_audition(result_obj, call_args):
+    target_used = _object(result_obj).get("target") or _object(call_args).get("target")
+    status_used = _object(result_obj).get("status")
+    return (target_used != "ios"
+            and not _object(call_args).get("start_paused")
+            and status_used not in ("awaiting_user", "paused", "stopped"))
 def _playback_cover_content(track):
     url = track.get("cover_url")
     if not url:
@@ -4387,9 +4733,11 @@ def call_tool(name, arguments, auth=None):
                        "error": str(error)}
             return {"isError": True, "content": [{"type": "text", "text": json.dumps(payload)}]}
         if name == "play_song" and not bridged.get("isError"):
-            played = _object(_object(bridged.get("structuredContent")).get("track")).get("song_id")
-            if played is not None:
-                _record_implicit_action(_CORE_REF, "audition", [played], source_agent=caller_agent)
+            sc = _object(bridged.get("structuredContent"))
+            if _should_record_play_audition(sc, call_args):
+                played = _object(sc.get("track")).get("song_id")
+                if played is not None:
+                    _record_implicit_action(_CORE_REF, "audition", [played], source_agent=caller_agent)
         return bridged
     try:
         if name in ("recommend_music", "run_music_workflow"):
@@ -4398,8 +4746,11 @@ def call_tool(name, arguments, auth=None):
         else:
             tool_result = handler(call_args)
     except Exception as e:
-        logger.error(f"Tool error [{name}]: {type(e).__name__}: {e}")
-        return {"content": [{"type": "text", "text": json.dumps({"error": str(e)}, ensure_ascii=False)}], "isError": True}
+        logger.error("Tool error [%s]: %s", name, type(e).__name__)
+        return {
+            "content": [{"type": "text", "text": json.dumps({"error": f"Internal error while running {name}"}, ensure_ascii=False)}],
+            "isError": True,
+        }
     result = {"content": [{"type": "text", "text": json.dumps(tool_result, ensure_ascii=False, separators=(",", ":"))}]}
     if isinstance(tool_result, dict) and "error" in tool_result:
         result["isError"] = True
@@ -4408,7 +4759,7 @@ def call_tool(name, arguments, auth=None):
         cover = _playback_cover_content(_object(tool_result.get("track")))
         if cover:
             result["content"].append(cover)
-        if name == "play_song":
+        if name == "play_song" and _should_record_play_audition(tool_result, call_args):
             played = _object(tool_result.get("track")).get("song_id")
             if played is not None:
                 _record_implicit_action(_CORE_REF, "audition", [played], source_agent=caller_agent)
@@ -4476,7 +4827,16 @@ def handle_rpc(message, auth=None):
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": [tool for tool in TOOLS if tool_allowed(tool["name"], auth)]}
+        can_write_fb = tool_allowed("record_recommendation_feedback", auth)
+        visible_tools = []
+        for tool in TOOLS:
+            if not tool_allowed(tool["name"], auth):
+                continue
+            if not can_write_fb and tool["name"] in ("recommend_music", "run_music_workflow"):
+                visible_tools.append(dict(tool, annotations=_RO_ANNOT))
+            else:
+                visible_tools.append(tool)
+        result = {"tools": visible_tools}
     elif method == "resources/list":
         result = {"resources": [WIDGET_RESOURCE]}
     elif method == "resources/templates/list":
@@ -4633,23 +4993,26 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         if status >= 400:
             # The request body may be unread; do not let it leak into a next keep-alive request.
             self.close_connection = True
-        self.send_response(status)
-        self._cors()
-        has_cc = False
-        for k, v in (headers or {}).items():
-            if k.lower() == 'cache-control':
-                has_cc = True
-            self.send_header(k, v)
-        if not has_cc:
-            self.send_header('Cache-Control', 'no-store')
-        if data is not None:
-            self.send_header('Content-Type', 'application/json')
-        self.send_header('Content-Length', str(len(body)))
-        if self.close_connection:
-            self.send_header('Connection', 'close')
-        self.end_headers()
-        if body and self.command != 'HEAD':
-            self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self._cors()
+            has_cc = False
+            for k, v in (headers or {}).items():
+                if k.lower() == 'cache-control':
+                    has_cc = True
+                self.send_header(k, v)
+            if not has_cc:
+                self.send_header('Cache-Control', 'no-store')
+            if data is not None:
+                self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            if self.close_connection:
+                self.send_header('Connection', 'close')
+            self.end_headers()
+            if body and self.command != 'HEAD':
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            self.close_connection = True
 
     def _send_html(self, content, status=200, csp=None, headers=None, referrer_policy='no-referrer'):
         body = content.encode('utf-8')
@@ -4685,9 +5048,30 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             self.send_header('Connection', 'close')
         self.end_headers()
 
+    _TRUSTED_PROXY_NETS = (
+        ipaddress.ip_network("127.0.0.0/8"),
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+        ipaddress.ip_network("::1/128"),
+        ipaddress.ip_network("fc00::/7"),
+    )
+
+    def _peer_is_trusted_proxy(self):
+        if not TRUST_PROXY:
+            return False
+        raw_peer = str(self.client_address[0]).split('%', 1)[0]
+        try:
+            addr = ipaddress.ip_address(raw_peer)
+            if addr.version == 6 and addr.ipv4_mapped is not None:
+                addr = addr.ipv4_mapped
+            return any(addr in net for net in self._TRUSTED_PROXY_NETS)
+        except ValueError:
+            return False
+
     def _client_address(self):
         address = self.client_address[0]
-        if TRUST_PROXY:
+        if self._peer_is_trusted_proxy():
             # The rightmost entry across all X-Forwarded-For header lines is appended
             # by the nearest trusted proxy; earlier entries are caller-controlled.
             entries = [
@@ -4703,7 +5087,7 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
     def _is_https_request(self):
         if PUBLIC_URL.startswith('https://'):
             return True
-        if TRUST_PROXY:
+        if self._peer_is_trusted_proxy():
             protos = [
                 part.strip().lower()
                 for raw in (self.headers.get_all('X-Forwarded-Proto') or ())
@@ -4715,15 +5099,18 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         return False
 
     def _host_allowed(self):
-        """Reject DNS-rebound Host headers on loopback bindings."""
-        if not _loopback_bind():
-            return True
-        host_hdr = (self.headers.get('Host') or '').strip()
+        """Validate Host framing and reject DNS-rebound Host headers."""
+        host_headers = self.headers.get_all('Host') or []
+        if len(host_headers) > 1:
+            return False
+        host_hdr = (host_headers[0] if host_headers else '').strip()
         if not host_hdr:
-            return True
+            return getattr(self, 'request_version', '') != 'HTTP/1.1'
         parsed = _parse_http_origin(f"http://{host_hdr}")
         if parsed is None:
             return False
+        if not _loopback_bind() and not PUBLIC_URL:
+            return True
         hostname = parsed[1]
         if hostname in ('localhost', '127.0.0.1', '::1'):
             return True
@@ -4735,26 +5122,23 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             if pub is not None and hostname == pub[1]:
                 return True
         if TRUST_PROXY:
-            # Behind a trusted reverse proxy (e.g., Cloudflare Tunnel forwarding Host), allow configured origins.
             for allowed in ALLOWED_ORIGINS:
                 ap = _parse_http_origin(allowed)
                 if ap is not None and hostname == ap[1]:
                     return True
-            if self.headers.get_all('X-Forwarded-For') or self.headers.get_all('X-Forwarded-Proto'):
-                return True
         return False
 
     def _login_origin_allowed(self):
         fetch_site = (self.headers.get('Sec-Fetch-Site') or '').strip().lower()
-        if fetch_site == 'cross-site':
+        if fetch_site not in ('', 'same-origin', 'none'):
             return False
         origin = self.headers.get('Origin')
         if not origin:
-            return True
+            return self._host_allowed()
         if origin.strip().lower() == 'null':
             # Browsers send Origin: null on same-origin form POSTs under no-referrer
             # policies or privacy extensions, while attesting Sec-Fetch-Site: same-origin.
-            return fetch_site == 'same-origin'
+            return fetch_site == 'same-origin' and self._host_allowed()
         parsed_origin = _parse_http_origin(origin.rstrip('/'))
         if parsed_origin is None:
             return False
@@ -4768,12 +5152,12 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             if pub is not None and parsed_origin == pub:
                 return True
         host = (self.headers.get('Host') or '').strip()
-        if host:
+        if host and self._host_allowed():
             host_origin = _parse_http_origin(f"{parsed_origin[0]}://{host}")
             if host_origin is not None and parsed_origin == host_origin:
-                if parsed_origin[0] == 'https' or host_origin[1] in ('localhost', '127.0.0.1', '::1'):
+                if host_origin[1] in ('localhost', '127.0.0.1', '::1'):
                     return True
-                if not is_https and pub is None:
+                if pub is None and (parsed_origin[0] == 'https' or not is_https):
                     return True
         return False
 
@@ -4791,13 +5175,13 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         """Host + Origin + auth checks shared by every MCP route. Returns True if the request may go on."""
         self.auth_context = None
         if not self._host_allowed():
-            logger.warning("Rejected %s %s: Host not allowed (host=%r)",
-                           self.command, self._path(), (self.headers.get('Host') or '')[:120])
+            logger.warning("Rejected %s %r: Host not allowed (host=%r)",
+                           self.command, self._path()[:120], (self.headers.get('Host') or '')[:120])
             self._send(403, {"error": "Host not allowed"})
             return False
         if not origin_allowed(self.headers.get('Origin')):
-            logger.warning("Rejected %s %s: Origin not allowed (origin=%r)",
-                           self.command, self._path(), (self.headers.get('Origin') or '')[:120])
+            logger.warning("Rejected %s %r: Origin not allowed (origin=%r)",
+                           self.command, self._path()[:120], (self.headers.get('Origin') or '')[:120])
             self._send(403, {"error": "Origin not allowed"})
             return False
         context = authenticate(self.headers.get('Authorization'))
@@ -4808,8 +5192,8 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
                     f'Bearer resource_metadata="{OAUTH.resource_metadata_url}", '
                     f'scope="{OAUTH.scope_string}"'
                 )
-            logger.info("Unauthorized %s %s (has_auth=%s)",
-                        self.command, self._path(), bool(self.headers.get('Authorization')))
+            logger.info("Unauthorized %s %r (has_auth=%s)",
+                        self.command, self._path()[:120], bool(self.headers.get('Authorization')))
             self._send(401, {"error": "Unauthorized"}, headers)
             return False
         self.auth_context = context
@@ -4867,7 +5251,11 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             if tokens != ['chunked']:
                 self.close_connection = True
                 return None, 501, "Unsupported Transfer-Encoding"
-            data, status, msg = self._read_chunked_body(limit)
+            try:
+                data, status, msg = self._read_chunked_body(limit)
+            except (TimeoutError, ConnectionResetError, BrokenPipeError, OSError):
+                self.close_connection = True
+                return None, 408, "Request body read timed out"
             if status is not None:
                 self.close_connection = True
             return data, status, msg
@@ -4894,7 +5282,11 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             return None, 413, "Body too large"
         if length == 0:
             return b'', None, None
-        data = self.rfile.read(length)
+        try:
+            data = self.rfile.read(length)
+        except (TimeoutError, ConnectionResetError, BrokenPipeError, OSError):
+            self.close_connection = True
+            return None, 408, "Request body read timed out"
         if len(data) != length:
             self.close_connection = True
             return None, 400, "Incomplete request body"
@@ -4941,7 +5333,7 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             return False
         return True
 
-    def _read_form_body(self, limit=65536):
+    def _read_form_body(self, limit=65536, *, reject_duplicates=False):
         data, status, _ = self._read_body(limit)
         if status is not None:
             return None
@@ -4949,17 +5341,38 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             raw = data.decode('utf-8')
         except UnicodeDecodeError:
             return None
-        parsed = urllib.parse.parse_qs(raw, keep_blank_values=True)
+        try:
+            parsed = urllib.parse.parse_qs(raw, keep_blank_values=True, max_num_fields=64)
+        except ValueError:
+            return None
+        if reject_duplicates and any(len(values) > 1 for values in parsed.values()):
+            return None
         return {key: values[-1] for key, values in parsed.items()}
 
     # -- routes --
     def do_OPTIONS(self):
         self._close_if_unexpected_body()
+        if not self._host_allowed():
+            return self._send(403, {"error": "Host not allowed"})
         self._send(204 if origin_allowed(self.headers.get('Origin')) else 403)
 
     def _query(self):
-        return {key: values[-1] for key, values in
-                urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).items()}
+        try:
+            parsed = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=64)
+        except ValueError:
+            return {}
+        return {key: values[-1] for key, values in parsed.items()}
+
+    def _oauth_query(self):
+        try:
+            parsed = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(self.path).query, keep_blank_values=True, max_num_fields=64,
+            )
+        except ValueError:
+            return None
+        if any(len(values) > 1 for values in parsed.values()):
+            return None
+        return {key: values[-1] for key, values in parsed.items()}
 
     def do_GET(self):
         self._close_if_unexpected_body()
@@ -4978,8 +5391,12 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             return self._send(200, OAUTH.authorization_server_metadata(),
                               {'Cache-Control': 'no-store'})
         if OAUTH and path == '/authorize':
+            if not self._host_allowed():
+                return self._send(403, {"error": "Host not allowed"})
             return self._handle_authorize_page()
         if path == '/login':
+            if not self._host_allowed():
+                return self._send(403, {"error": "Host not allowed"})
             return self._handle_login_page()
         if path.startswith('/stream/'):
             return self._handle_stream(head=False)
@@ -5011,8 +5428,16 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         if self._path() != '/mcp':
             return self._send(404, {"error": "Not found"})
         sid = self.headers.get('Mcp-Session-Id')
-        with _sessions_lock:
-            known = _sessions.pop(sid, None) if sid else None
+        caller_principal = _principal_key(self.auth_context)
+        known = False
+        if sid:
+            with _sessions_lock:
+                sess = _sessions.get(sid)
+                if sess is not None:
+                    sess_principal = sess.get("principal")
+                    if sess_principal is None or sess_principal == caller_principal:
+                        _sessions.pop(sid, None)
+                        known = True
         self._send(204 if known else 404)
 
     def _request_auth_context(self, session_agent=None):
@@ -5028,6 +5453,12 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self._path()
+        if OAUTH and path in ('/register', '/authorize', '/token'):
+            if not self._host_allowed():
+                return self._send(403, {"error": "Host not allowed"})
+        elif path.startswith('/login'):
+            if not self._host_allowed():
+                return self._send(403, {"error": "Host not allowed"})
         if OAUTH and path == '/register':
             return self._handle_register()
         if OAUTH and path == '/authorize':
@@ -5056,11 +5487,16 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             return self._send(400, _rpc_error(None, -32600, f"Unsupported MCP-Protocol-Version: {version}"))
         sid = self.headers.get('Mcp-Session-Id')
         session_agent = None
+        caller_principal = _principal_key(self.auth_context)
         if sid:
             with _sessions_lock:
                 sess = _sessions.get(sid)
             if sess is None:
                 logger.info("POST /mcp unknown session -> 404")
+                return self._send(404, _rpc_error(None, -32001, "Session not found"))
+            sess_principal = sess.get("principal")
+            if sess_principal is not None and sess_principal != caller_principal:
+                logger.warning("POST /mcp session principal mismatch -> 404")
                 return self._send(404, _rpc_error(None, -32001, "Session not found"))
             session_agent = sess.get("agent")
         payload, ok = self._read_json()
@@ -5074,7 +5510,12 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             new_sid = str(uuid.uuid4())
             stored_agent = (req_auth or {}).get("agent")
             with _sessions_lock:
-                _sessions[new_sid] = {"version": init_version, "created": time.time(), "agent": stored_agent}
+                _sessions[new_sid] = {
+                    "version": init_version,
+                    "created": time.time(),
+                    "agent": stored_agent,
+                    "principal": _principal_key(req_auth),
+                }
                 if len(_sessions) > 1000:  # forget the oldest; that client just re-initializes
                     _sessions.pop(next(iter(_sessions)))
             headers['Mcp-Session-Id'] = new_sid
@@ -5088,13 +5529,15 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
     _AUTHORIZE_CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"
 
     def _oauth_error(self, exc):
-        logger.warning("OAuth %s %s -> %s %s: %s",
-                       self.command, self._path(), exc.status, exc.error, exc.description)
+        logger.warning("OAuth %s %r -> %s %s: %s",
+                       self.command, self._path()[:120], exc.status, exc.error, exc.description)
         self._send(exc.status, {"error": exc.error, "error_description": exc.description},
                    {'Cache-Control': 'no-store', 'Pragma': 'no-cache'})
 
     def _handle_authorize_page(self):
-        params = self._query()
+        params = self._oauth_query()
+        if params is None:
+            return self._send_html(OAUTH.authorization_page({}, "duplicate or excessive OAuth parameters"), 400)
         try:
             OAUTH.validate_authorization_request(params)
         except OAuthError as exc:
@@ -5110,10 +5553,10 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
                            (self.headers.get('Origin') or '')[:120],
                            (self.headers.get('Sec-Fetch-Site') or '')[:32])
             return self._send(403, {"error": "Origin not allowed"}, {'Cache-Control': 'no-store'})
-        params = self._read_form_body()
+        params = self._read_form_body(reject_duplicates=True)
         if params is None:
             logger.warning("OAuth POST /authorize -> 400 malformed form body")
-            return self._send_html("<h1>授权请求无效</h1><p>请求体格式错误。</p>", 400)
+            return self._send_html("<h1>授权请求无效</h1><p>请求体格式错误或包含重复参数。</p>", 400)
         password = params.pop('password', '')
         confirm_write = params.pop('confirm_write', '')
         address = self._client_address()
@@ -5149,23 +5592,32 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         self._send(201, data, {'Cache-Control': 'no-store'})
 
     def _handle_token(self):
-        params = self._read_form_body()
+        params = self._read_form_body(reject_duplicates=True)
         if params is None:
             logger.warning("OAuth POST /token -> 400 invalid form body")
             return self._send(400, {"error": "invalid_request",
-                                    "error_description": "form body required"},
+                                    "error_description": "valid form body without duplicate parameters required"},
                               {'Cache-Control': 'no-store', 'Pragma': 'no-cache'})
-        if not params.get('client_id'):
-            auth_hdr = self.headers.get('Authorization') or ''
-            scheme, _, b64 = auth_hdr.partition(' ')
-            if scheme.lower() == 'basic' and b64.strip():
-                try:
-                    decoded = base64.b64decode(b64.strip()).decode('utf-8')
-                    cid, sep, _ = decoded.partition(':')
-                    if sep and cid:
-                        params['client_id'] = urllib.parse.unquote_plus(cid)
-                except Exception:
-                    pass
+        auth_hdr = self.headers.get('Authorization') or ''
+        scheme, _, b64 = auth_hdr.partition(' ')
+        if scheme.lower() == 'basic' and b64.strip():
+            basic_cid = None
+            try:
+                decoded = base64.b64decode(b64.strip(), validate=True).decode('utf-8')
+                cid, sep, _ = decoded.partition(':')
+                if sep and cid:
+                    basic_cid = urllib.parse.unquote_plus(cid)
+            except Exception:
+                basic_cid = None
+            if basic_cid is None:
+                return self._send(400, {"error": "invalid_client",
+                                        "error_description": "malformed Basic Authorization header"},
+                                  {'Cache-Control': 'no-store', 'Pragma': 'no-cache'})
+            if params.get('client_id') and params['client_id'] != basic_cid:
+                return self._send(400, {"error": "invalid_request",
+                                        "error_description": "conflicting client_id in Authorization header and body"},
+                                  {'Cache-Control': 'no-store', 'Pragma': 'no-cache'})
+            params['client_id'] = basic_cid
         try:
             data = OAUTH.exchange_token(params)
         except OAuthError as exc:
@@ -5296,9 +5748,9 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
                     "status": "error",
                     "error": "Cookie 已被其他登录操作更新，请重新生成二维码",
                 }, {'Cache-Control': 'no-store'})
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 logger.error("Failed to save NetEase cookie to .env: %s", type(exc).__name__)
-                return self._send(500, {"status": "error", "error": "已热更新内存，但写入 .env 失败"},
+                return self._send(500, {"status": "error", "error": "Cookie 校验或写入 .env 失败"},
                                   {'Cache-Control': 'no-store'})
             acc = account_status({})
             logger.info("NetEase cookie updated via web QR login (keys: %s)",
@@ -5322,9 +5774,9 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             res = refresh_netease_cookie(_CORE_REF, persist=True)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             logger.error("Failed to save refreshed NetEase cookie to .env: %s", type(exc).__name__)
-            return self._send(500, {"ok": False, "error": "已热更新内存，但写入 .env 失败"},
+            return self._send(500, {"ok": False, "error": "Cookie 校验或写入 .env 失败"},
                               {'Cache-Control': 'no-store'})
         if not res.get('ok'):
             return self._send(502, {"ok": False, "error": res.get("error", "Cookie 刷新失败")},
@@ -5458,32 +5910,62 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             return self._send(502, {"error": "Could not reach the media CDN"})
         if upstream is None:
             return self._send(502, {"error": "Could not reach the media CDN"})
+        _MAX_STREAM_BYTES = 512 * 1024 * 1024
         try:
             status = getattr(upstream, 'status', 200)
+            get_all = getattr(upstream.headers, 'get_all', None)
+            up_te = (get_all('Transfer-Encoding') or []) if get_all else (
+                [upstream.headers.get('Transfer-Encoding')] if upstream.headers.get('Transfer-Encoding') else []
+            )
+            up_cl_list = (get_all('Content-Length') or []) if get_all else (
+                [upstream.headers.get('Content-Length')] if upstream.headers.get('Content-Length') else []
+            )
+            expected_len = None
+            if not up_te and len(up_cl_list) == 1:
+                cl_str = _safe_header_value(up_cl_list[0], max_len=20)
+                if cl_str and cl_str.isascii() and cl_str.isdigit():
+                    parsed_cl = int(cl_str)
+                    if 0 <= parsed_cl <= _MAX_STREAM_BYTES:
+                        expected_len = parsed_cl
             self.send_response(status)
             self._cors()
             self.send_header('Content-Type', _safe_media_content_type(upstream.headers.get('Content-Type')))
             self.send_header('Content-Disposition', 'inline; filename="track"')
             self.send_header('Content-Security-Policy', "default-src 'none'; sandbox")
-            for name in ('Content-Length', 'Content-Range', 'Accept-Ranges', 'ETag'):
+            if expected_len is not None:
+                self.send_header('Content-Length', str(expected_len))
+            for name in ('Content-Range', 'Accept-Ranges', 'ETag'):
                 value = _safe_header_value(upstream.headers.get(name))
                 if value:
                     self.send_header(name, value)
             self.send_header('Cache-Control', 'private, max-age=300')
             self.send_header('Referrer-Policy', 'no-referrer')
             self.send_header('X-Content-Type-Options', 'nosniff')
-            if not _safe_header_value(upstream.headers.get('Content-Length')):
+            if expected_len is None:
                 self.close_connection = True
                 self.send_header('Connection', 'close')
             self.end_headers()
             if head:
                 return
+            bytes_written = 0
             while True:
-                chunk = upstream.read(64 * 1024)
+                read_size = 64 * 1024
+                if expected_len is not None:
+                    rem = expected_len - bytes_written
+                    if rem <= 0:
+                        break
+                    read_size = min(read_size, rem)
+                chunk = upstream.read(read_size)
                 if not chunk:
                     break
+                if bytes_written + len(chunk) > _MAX_STREAM_BYTES:
+                    self.close_connection = True
+                    break
                 self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError, OSError):
+                bytes_written += len(chunk)
+            if expected_len is not None and bytes_written != expected_len:
+                self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             # A partial body cannot be followed by another response on this
             # connection, so never let http.server reuse it.
             self.close_connection = True
@@ -5494,12 +5976,17 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
     def _handle_sse(self):
         sid = uuid.uuid4().hex
         outbox = queue.Queue(maxsize=MAX_SSE_QUEUE)
+        init_meta = {
+            "agent": (getattr(self, 'auth_context', None) or {}).get("agent"),
+            "principal": _principal_key(getattr(self, 'auth_context', None)),
+        }
         with _sessions_lock:
             if len(_sse_sessions) >= MAX_SSE_SESSIONS:
                 return self._send(503, {"error": "Too many active SSE sessions"})
             _sse_sessions[sid] = outbox
+            _sse_session_meta[sid] = init_meta
         try:
-            self.connection.settimeout(None)
+            self.connection.settimeout(15)
         except OSError:
             pass
         self.send_response(200)
@@ -5519,7 +6006,7 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
                 except queue.Empty:
                     self.wfile.write(b": keepalive\n\n")
                 self.wfile.flush()
-        except OSError:
+        except (TimeoutError, OSError):
             pass
         finally:
             with _sessions_lock:
@@ -5528,11 +6015,16 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_legacy_post(self):
         sid = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('sessionId', [''])[0]
+        caller_principal = _principal_key(self.auth_context)
         with _sessions_lock:
             outbox = _sse_sessions.get(sid)
-            session_agent = (_sse_session_meta.get(sid) or {}).get("agent")
+            meta = dict(_sse_session_meta.get(sid) or {})
         if outbox is None:
             return self._send(404, {"error": "Unknown sessionId"})
+        sess_principal = meta.get("principal")
+        if sess_principal is not None and sess_principal != caller_principal:
+            return self._send(404, {"error": "Unknown sessionId"})
+        session_agent = meta.get("agent")
         payload, ok = self._read_json()
         if not ok:
             return
@@ -5540,7 +6032,8 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         if init_agent:
             with _sessions_lock:
                 if sid in _sse_sessions:
-                    _sse_session_meta[sid] = {"agent": init_agent}
+                    cur = _sse_session_meta.setdefault(sid, {})
+                    cur["agent"] = init_agent
             session_agent = init_agent
         response, _ = handle_payload(payload, self._request_auth_context(session_agent))
         if response is not None:
@@ -5556,6 +6049,27 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
     request_queue_size = 32
+    max_concurrent_connections = 64
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._conn_semaphore = threading.BoundedSemaphore(self.max_concurrent_connections)
+
+    def process_request(self, request, client_address):
+        if not self._conn_semaphore.acquire(timeout=5.0):
+            self.close_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_semaphore.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_semaphore.release()
 
 def _loopback_bind():
     if HOST.lower() == 'localhost':
@@ -5609,6 +6123,8 @@ def validate_startup():
             "A non-loopback listener requires MCP_AUTH_TOKEN or OAuth. "
             "Bind MCP_HOST=127.0.0.1 for local use, or explicitly set MCP_ALLOW_UNAUTHENTICATED=true."
         )
+    if '*' in ALLOWED_ORIGINS and not (AUTH_TOKEN or OAUTH):
+        raise SystemExit("Wildcard MCP_ALLOWED_ORIGINS='*' requires MCP_AUTH_TOKEN or OAuth.")
     if PLAYER_MAC_ENABLED and not (AUTH_TOKEN or OAUTH):
         raise SystemExit("MCP_PLAYER_MAC_ENABLED requires MCP_AUTH_TOKEN or OAuth.")
     if PLAYBACK_BRIDGE_PORT or PLAYBACK_BRIDGE_TOKEN_FILE:
@@ -5648,14 +6164,17 @@ def _startup_checks():
     if OAUTH:
         logger.info("OAuth enabled for %s (scopes: %s)", PUBLIC_URL, OAUTH.scope_string)
 
+TOGETHER_WORKER = None
+
 def load_extensions():
     """Optional extensions, each switched on by its own env flag. A failing extension is
     logged and skipped; the core tools keep working."""
+    global TOGETHER_WORKER
     core = sys.modules.get(__name__, _CORE_REF)
     if os.environ.get("TOGETHER_ENABLED", "").lower() in ("1", "true", "yes", "on"):
         try:
             import together
-            together.setup(core)
+            TOGETHER_WORKER = together.setup(core)
             logger.info("Listen Together extension loaded")
         except Exception as e:
             logger.error("Listen Together extension not loaded: %s: %s", type(e).__name__, e)
@@ -5730,6 +6249,15 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         logger.info("Server shutting down")
     finally:
+        if TOGETHER_WORKER is not None:
+            for closer in ("stop", "close"):
+                fn = getattr(TOGETHER_WORKER, closer, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+                    break
         if MUSIC_SCHEDULER is not None:
             MUSIC_SCHEDULER.close()
         if HOST_PLAYER is not None:

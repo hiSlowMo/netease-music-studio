@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 from calendar import monthrange
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 CADENCES = ("daily", "weekly", "monthly")
 WORKFLOWS = ("discover", "organize_likes", "listening_report")
@@ -25,7 +25,14 @@ def next_occurrence(anchor, cadence, now):
     if first_ts > now:
         return first_ts
     if cadence in ("daily", "weekly"):
-        step = 86400 if cadence == "daily" else 7 * 86400
+        unit_days = 1 if cadence == "daily" else 7
+        approx_steps = max(1, int((now - first_ts) // (unit_days * 86400)))
+        for steps in (approx_steps, approx_steps + 1, approx_steps + 2):
+            cand_dt = first + timedelta(days=steps * unit_days)
+            cand_ts = cand_dt.timestamp()
+            if cand_ts > now:
+                return cand_ts
+        step = unit_days * 86400
         return first_ts + ((now - first_ts) // step + 1) * step
     dt = datetime.fromtimestamp(now, first.tzinfo)
     month_index = dt.year * 12 + dt.month - 1
@@ -43,14 +50,23 @@ def schedule_view(row, *, include_result=False, now=None):
     status = row["last_status"]
     if status == "running" and (row["lease_until"] is None or row["lease_until"] <= instant):
         status = "interrupted"
+    try:
+        opts = json.loads(row["options"]) if row["options"] else {}
+    except (TypeError, ValueError):
+        opts = {}
+    raw_pid = row["playlist_id"]
+    pid = int(raw_pid) if (raw_pid is not None and str(raw_pid).isdigit()) else None
     result = {
-        "schedule_id": row["id"], "workflow": row["workflow"], "options": json.loads(row["options"]),
-        "playlist_id": int(row["playlist_id"]) if row["playlist_id"] else None, "cadence": row["cadence"],
+        "schedule_id": row["id"], "workflow": row["workflow"], "options": opts,
+        "playlist_id": pid, "cadence": row["cadence"],
         "enabled": bool(row["enabled"]), "next_run": _timestamp(row["next_run"]),
         "last_run": _timestamp(row["last_run"]), "last_status": status,
     }
     if include_result:
-        result["last_result"] = json.loads(row["last_result"]) if row["last_result"] else None
+        try:
+            result["last_result"] = json.loads(row["last_result"]) if row["last_result"] else None
+        except (TypeError, ValueError):
+            result["last_result"] = {"error": "Corrupted stored schedule result"}
     return result
 
 
@@ -67,8 +83,7 @@ class MusicScheduler:
 
     def create(self, owner, workflow, options, playlist_id, cadence, anchor, first_run):
         schedule_id = uuid.uuid4().hex
-        with self.store.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.store.connect(immediate=True) as conn:
             count = conn.execute("SELECT count(*) FROM schedules WHERE owner = ?", (str(owner),)).fetchone()[0]
             if count >= 50:
                 return {"error": "A NetEase account can have up to 50 music schedules."}
@@ -98,10 +113,9 @@ class MusicScheduler:
         return schedule_view(row, include_result=True)
 
     def set_enabled(self, owner, schedule_id, action):
-        with self.store.connect(create=False) as conn:
+        with self.store.connect(create=False, immediate=True) as conn:
             if conn is None:
                 return {"error": "Music schedule not found."}
-            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM schedules WHERE id = ? AND owner = ?",
                                (schedule_id, str(owner))).fetchone()
             if row is None:
@@ -122,10 +136,9 @@ class MusicScheduler:
         return schedule_view(row)
 
     def _claim(self, owner, now, schedule_id=None):
-        with self.store.connect(create=False) as conn:
+        with self.store.connect(create=False, immediate=True) as conn:
             if conn is None:
                 return None
-            conn.execute("BEGIN IMMEDIATE")
             if schedule_id:
                 row = conn.execute("SELECT * FROM schedules WHERE id = ? AND owner = ?",
                                    (schedule_id, str(owner))).fetchone()
@@ -177,12 +190,17 @@ class MusicScheduler:
         except Exception as error:
             self.logger.warning("Scheduled workflow failed (%s)", type(error).__name__)
             result = {"error": "Scheduled workflow failed."}
-        status = "failed" if "error" in result else "succeeded"
-        with self.store.connect() as conn:
+        status = "failed" if (not isinstance(result, dict) or "error" in result) else "succeeded"
+        try:
+            serialized = json.dumps(result, ensure_ascii=False, default=str)
+        except Exception:
+            serialized = json.dumps({"error": "Scheduled workflow produced non-serializable output"})
+            status = "failed"
+        with self.store.connect(immediate=True) as conn:
             updated = conn.execute("""
                 UPDATE schedules SET last_status = ?, last_result = ?, run_id = NULL, lease_until = NULL
                 WHERE id = ? AND run_id = ?
-            """, (status, json.dumps(result, ensure_ascii=False), selected["id"], selected["run_id"]))
+            """, (status, serialized, selected["id"], selected["run_id"]))
             if updated.rowcount != 1:
                 return {"error": "The schedule claim expired before completion could be recorded."}
             row = conn.execute("SELECT * FROM schedules WHERE id = ?", (selected["id"],)).fetchone()
@@ -193,13 +211,20 @@ class MusicScheduler:
             return None
         now = time.time()
         with self.store.connect(create=False) as conn:
-            if conn is None or conn.execute("""
-                SELECT 1 FROM schedules WHERE enabled = 1 AND next_run <= ?
-                    AND (lease_until IS NULL OR lease_until <= ?) LIMIT 1
-            """, (now, now)).fetchone() is None:
+            if conn is None:
+                return None
+            due_owners = {
+                str(r[0]) for r in conn.execute("""
+                    SELECT DISTINCT owner FROM schedules WHERE enabled = 1 AND next_run <= ?
+                        AND (lease_until IS NULL OR lease_until <= ?) LIMIT 10
+                """, (now, now)).fetchall()
+            }
+            if not due_owners:
                 return None
         identity = self.identity_for()
-        return self.run(identity) if identity else None
+        if not identity or str(identity[0]) not in due_owners:
+            return None
+        return self.run(identity)
 
     def start(self):
         def loop():

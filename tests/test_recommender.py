@@ -104,8 +104,8 @@ class AdaptiveRecommenderTest(unittest.TestCase):
         self.fm_songs = [shared]
 
         out = self.s.recommend_music({"limit": 5})
-        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.3")
-        self.assertEqual(out["server_version"], "5.2.2")
+        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.4")
+        self.assertEqual(out["server_version"], "5.3.0")
         self.assertEqual(out["song_ids"][0], 101)
         top = out["recommendations"][0]
         self.assertEqual(set(top["sources"]), {"daily", "similar", "private_radar", "personal_fm"})
@@ -916,8 +916,8 @@ class AdaptiveRecommenderTest(unittest.TestCase):
             "wildcard_slots": 0,
             "track_impressions": False,
         })
-        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.3")
-        self.assertEqual(out["server_version"], "5.2.2")
+        self.assertEqual(out["algorithm"], "adaptive-mmr-bandit-v4.4")
+        self.assertEqual(out["server_version"], "5.3.0")
         artists = [item["artists"] for item in out["recommendations"]]
         self.assertLessEqual(artists.count("Japanese Football"), 1)
         self.assertNotIn(9600, out["song_ids"])
@@ -952,10 +952,10 @@ class AdaptiveRecommenderTest(unittest.TestCase):
         self.assertEqual(round2["decision_context"]["active_constraints"]["exclude_song_ids"], round1["song_ids"])
 
         # 4. Version visibility across read-only profile & ledger tools.
-        self.assertEqual(self.s.get_taste_memory({})["server_version"], "5.2.2")
-        self.assertEqual(self.s.get_recommendation_history({})["server_version"], "5.2.2")
-        self.assertEqual(self.s.get_feedback_history({})["server_version"], "5.2.2")
-        self.assertEqual(self.s.get_user_taste_profile({})["server_version"], "5.2.2")
+        self.assertEqual(self.s.get_taste_memory({})["server_version"], "5.3.0")
+        self.assertEqual(self.s.get_recommendation_history({})["server_version"], "5.3.0")
+        self.assertEqual(self.s.get_feedback_history({})["server_version"], "5.3.0")
+        self.assertEqual(self.s.get_user_taste_profile({})["server_version"], "5.3.0")
 
     def test_v5_2_1_explicit_disliked_song_hard_excluded_without_harming_artist_and_unblockable(self):
         loved_seed = _song(9700, "this girl", "elijah who", "Gentle Boy")
